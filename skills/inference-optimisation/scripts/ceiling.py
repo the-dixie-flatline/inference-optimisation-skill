@@ -23,10 +23,15 @@ hc_count is a gated-residual stream count. It is not layer_visit_multiplier.
 A missing multiplier stays 1 even when hc_count is set.
 
 kv_cap_tokens, when set, caps the context used for the core KV term and replaces
-the dense prefill attention span L/2 with min(L/2, cap). The indexer fields
-(indexer_compress_ratio, indexer_kv_heads, indexer_head_dim, indexer_n_heads)
-are optional and must be set together. They add a compressed KV term and an
-indexer prefill term. Omitting them leaves the dense formulas unchanged.
+the dense prefill attention span L/2 with min(L/2, cap). indexer_budget is that
+same cap when kv_cap_tokens is omitted. Both set to different integers is an
+error, so a checkpoint budget cannot silently leave the 256K step on dense KV.
+The indexer fields (indexer_compress_ratio, indexer_kv_heads, indexer_head_dim,
+indexer_n_heads) are optional and must be set together. They add a compressed
+KV term and an indexer prefill term. indexer_layers, when set, is the layer
+count for both; otherwise both use attn_layers. Omitting the four fields leaves
+the dense formulas unchanged. Reported sizes are decimal GB (bytes / 1e9), the
+same unit as bandwidth_gbs.
 
 ple_gb and ngram_table_gb are printed and excluded from dense_gb and experts_gb.
 count_ple_bytes or include_ple_in_dense set to true is an error: the n-gram
@@ -204,11 +209,33 @@ def _indexer(m):
     return ratio, kv_heads, head_dim, n_heads
 
 
+def _resolved_kv_cap(m):
+    """Core KV cap. indexer_budget is the alias when kv_cap_tokens is omitted."""
+    has_cap = "kv_cap_tokens" in m and m["kv_cap_tokens"] is not None
+    has_budget = "indexer_budget" in m and m["indexer_budget"] is not None
+    cap = _require_integral("kv_cap_tokens", m["kv_cap_tokens"], 1) if has_cap else None
+    budget = _require_integral("indexer_budget", m["indexer_budget"], 1) if has_budget else None
+    if cap is not None and budget is not None and cap != budget:
+        raise ValueError(
+            "kv_cap_tokens (%s) and indexer_budget (%s) disagree; set one or make them equal"
+            % (cap, budget))
+    if cap is not None:
+        return cap
+    return budget
+
+
+def _indexer_layer_count(m):
+    """Indexer layer count. Falls back to attn_layers when indexer_layers is omitted."""
+    if "indexer_layers" in m and m["indexer_layers"] is not None:
+        return m["indexer_layers"]
+    return m.get("attn_layers", 0) or 0
+
+
 def _kv_context(m, ctx):
     """Core KV context. A cap shrinks a long prompt and does not raise a short one."""
-    if "kv_cap_tokens" not in m or m["kv_cap_tokens"] is None:
+    cap = _resolved_kv_cap(m)
+    if cap is None:
         return ctx
-    cap = _require_integral("kv_cap_tokens", m["kv_cap_tokens"], 1)
     if ctx < cap:
         return ctx
     return cap
@@ -220,10 +247,7 @@ def _indexer_kv_gb(m, ctx, kv_reads, visits):
     if spec is None:
         return 0.0
     ratio, kv_heads, head_dim, _n_heads = spec
-    if "indexer_layers" in m and m["indexer_layers"] is not None:
-        layers = m["indexer_layers"]
-    else:
-        layers = m.get("attn_layers", 0) or 0
+    layers = _indexer_layer_count(m)
     elem = m["indexer_elem_bytes"] if "indexer_elem_bytes" in m and m["indexer_elem_bytes"] is not None else 2
     bytes_per_token = layers * kv_heads * head_dim * elem / float(ratio)
     gb = bytes_per_token * ctx * kv_reads / 1e9
@@ -275,8 +299,7 @@ def validate(m):
     state_visit_multiplier(m)
     _check_ple(m)
     _check_hc(m)
-    if "kv_cap_tokens" in m and m["kv_cap_tokens"] is not None:
-        _require_integral("kv_cap_tokens", m["kv_cap_tokens"], 1)
+    _resolved_kv_cap(m)
     _indexer(m)
     if "indexer_layers" in m and m["indexer_layers"] is not None:
         _require_integral("indexer_layers", m["indexer_layers"], 0)
@@ -370,8 +393,9 @@ def prefill_ceiling(m, L):
     """Practical prefill tok/s. Checkpoint FLOPs are multiplied by layer_visit_multiplier."""
     visits = layer_visit_multiplier(m)
     linear = 2 * m["active_params_b"] * 1e9 * visits
-    if "kv_cap_tokens" in m and m["kv_cap_tokens"] is not None:
-        span = min(L / 2.0, float(_require_integral("kv_cap_tokens", m["kv_cap_tokens"], 1)))
+    cap = _resolved_kv_cap(m)
+    if cap is not None:
+        span = min(L / 2.0, float(cap))
     else:
         span = L / 2.0
     attn = 4 * m.get("attn_layers", 0) * m.get("attn_heads", 0) * m.get("head_dim", 0) * span * visits
@@ -380,7 +404,7 @@ def prefill_ceiling(m, L):
     if indexer is not None:
         ratio, _kv_heads, head_dim, n_heads = indexer
         compressed = (L / float(ratio)) / 2.0
-        indexer_flops = 4 * m.get("attn_layers", 0) * n_heads * head_dim * compressed * visits
+        indexer_flops = 4 * _indexer_layer_count(m) * n_heads * head_dim * compressed * visits
     extra = m.get("extra_flops_per_token", 0) or 0
     denom = linear + attn + indexer_flops + extra
     if not math.isfinite(denom) or denom <= 0:
@@ -460,12 +484,17 @@ def _write_report(m, out):
             print(f"  {L // 1024:>4}K {_format_rate(prefill_ceiling(m, L), 8)}", file=out)
     if m.get("kv_bytes_per_token"):
         print("\nKV: {:.2f} GB per 256K-token stream".format(m["kv_bytes_per_token"] * 262144 / 1e9), file=out)
-        if "kv_cap_tokens" in m and m["kv_cap_tokens"] is not None:
-            cap = _require_integral("kv_cap_tokens", m["kv_cap_tokens"], 1)
+        cap = _resolved_kv_cap(m)
+        if cap is not None:
             capped_gb = m["kv_bytes_per_token"] * cap / 1e9
+            capped_mib = m["kv_bytes_per_token"] * cap / float(2 ** 20)
             print(
-                "KV cap: %d tokens (%.2f GB of the core cache per stream)" % (cap, capped_gb),
+                "KV cap: %d tokens (%.3f GB, %.1f MiB of the core cache per stream)"
+                % (cap, capped_gb, capped_mib),
                 file=out)
+            if ("kv_cap_tokens" not in m or m["kv_cap_tokens"] is None) and (
+                    "indexer_budget" in m and m["indexer_budget"] is not None):
+                print("KV cap source: indexer_budget", file=out)
 
 
 def render(m):

@@ -8,8 +8,9 @@
 # can do int(stdout). A failed probe prints "error" on stdout and exits non-zero,
 # so that integer parse does not record 0. --report prints key=value lines
 # (human sizes look like "18.50 GiB"). telemetry is a separate opt-in stdout:
-# rss_bytes, metal_in_use_bytes, and swap_used_bytes, each on its own line.
-# It is not a sum, and it is not the watchdog integer.
+# rss_bytes, metal_in_use_bytes, swap_used_bytes, and process_status, each on
+# its own line. It is not a sum, and it is not the watchdog integer. A process
+# miss keeps exit 0 so a Metal sample is not dropped; process_status=missing.
 #
 # Modes (Darwin). These are different measurements. Never add RSS to Metal.
 #   auto      Per-process RSS (ps). This is the footprint for a PID, --pid, or a
@@ -26,7 +27,9 @@
 # Darwin tools:
 #   ioreg -r -d 1 -c IOAccelerator   (depth 1; max across nodes, not a sum)
 #   ps RSS. "inference" matches basenames omlx, omlx-server, llama-server,
-#   llama-cli, mlx_lm, mlx_vlm, vllm-mlx, vllm_mlx, plus python -m <module>.
+#   llama-cli, mlx_lm, mlx_vlm, vllm-mlx, vllm_mlx, plus python/Python -m
+#   <module>, a console script whose name starts with the pattern and a dot
+#   (mlx_vlm.server), and `uv run` of those. python -c and mlx_lm stay out.
 #   sysctl -n iogpu.wired_limit_mb  (0 is the default policy, not a 0-byte cap)
 #   vm_stat pageouts/swapouts are cumulative since boot.
 #   sysctl -n vm.swapusage is the swap currently in use.
@@ -226,19 +229,24 @@ read_swap_usage() {
   if ! command -v sysctl >/dev/null 2>&1; then
     return 0
   fi
-  raw=$(sysctl -n vm.swapusage 2>/dev/null || true)
+  raw=$(LC_ALL=C sysctl -n vm.swapusage 2>/dev/null || true)
   if [ -z "$raw" ]; then
     return 0
   fi
   bytes=$(printf '%s\n' "$raw" | awk '
     {
-      if (match($0, /used[[:space:]]*=[[:space:]]*[0-9.]+[KkMmGg]?/)) {
+      if (match($0, /used[[:space:]]*=[[:space:]]*[0-9][0-9.,]*[KkMmGg]?/)) {
         token = substr($0, RSTART, RLENGTH)
         sub(/^used[[:space:]]*=[[:space:]]*/, "", token)
         unit = ""
         if (token ~ /[A-Za-z]$/) {
           unit = substr(token, length(token), 1)
           token = substr(token, 1, length(token) - 1)
+        }
+        if (index(token, ".") && index(token, ",")) {
+          gsub(",", "", token)
+        } else if (index(token, ",")) {
+          gsub(",", ".", token)
         }
         mult = 1
         if (unit == "K" || unit == "k") mult = 1024
@@ -339,6 +347,18 @@ collect_rss_kb() {
   # Direct child, so a command line whose pid is this shell can be skipped.
   ps -ax -o pid=,rss=,command= >"$ps_file" 2>/dev/null || true
   parsed=$(awk -v skip1="$$" -v skip2="${PPID:-}" '
+    function base_of(path,    n, parts) {
+      n = split(path, parts, "/")
+      return parts[n]
+    }
+    function is_python(name) {
+      return tolower(name) ~ /^python([0-9].*)?$/
+    }
+    function name_hit(name, pat) {
+      if (name == pat) return 1
+      if (index(name, pat ".") == 1) return 1
+      return 0
+    }
     NR == FNR {
       if ($0 != "") pats[++npat] = $0
       next
@@ -351,10 +371,9 @@ collect_rss_kb() {
       sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]*/, "", cmd)
       ntok = split(cmd, tok, " ")
       argv0 = tok[1]
-      npart = split(argv0, parts, "/")
-      base = parts[npart]
+      base = base_of(argv0)
       mod = ""
-      if (base ~ /^python([0-9].*)?$/) {
+      if (is_python(base)) {
         for (i = 1; i <= ntok; i++) {
           if (tok[i] == "-m" && i < ntok) { mod = tok[i + 1]; break }
         }
@@ -362,8 +381,19 @@ collect_rss_kb() {
       hit = 0
       for (i = 1; i <= npat; i++) {
         pat = pats[i]
-        if (base == pat) hit = 1
-        else if (mod != "" && (mod == pat || index(mod, pat ".") == 1)) hit = 1
+        if (name_hit(base, pat)) hit = 1
+        else if (mod != "" && name_hit(mod, pat)) hit = 1
+        else if (tolower(base) == "uv") {
+          past_c = 0
+          for (j = 2; j <= ntok; j++) {
+            if (past_c) continue
+            if (tok[j] == "-c") { past_c = 1; continue }
+            if (tok[j] == "-m" && j < ntok && name_hit(tok[j + 1], pat)) { hit = 1; break }
+            if (tok[j] ~ /^-/) continue
+            if (is_python(base_of(tok[j]))) continue
+            if (name_hit(base_of(tok[j]), pat)) { hit = 1; break }
+          }
+        }
       }
       if (hit && !(pid in seen)) {
         seen[pid] = 1
@@ -439,14 +469,17 @@ emit_darwin() {
   fi
 }
 
-# Opt-in Darwin telemetry. Three keys, never a sum, and not the watchdog integer.
-# A missing process leaves rss_bytes empty. Metal in-use is empty unless status
+# Opt-in Darwin telemetry. Separate keys, never a sum, and not the watchdog integer.
+# A missing process leaves rss_bytes empty and process_status=missing, and still
+# exits 0 so a Metal sample is not dropped. Metal in-use is empty unless status
 # is ok (Alloc is a different counter and is not substituted). Swap is empty
 # when vm.swapusage could not be read.
 emit_telemetry() {
   rss_out=
+  status=missing
   if [ "$rss_matches" -gt 0 ]; then
     rss_out=$process_rss_bytes
+    status=ok
   fi
   metal_out=
   if [ "$metal_status" = "ok" ]; then
@@ -456,7 +489,8 @@ emit_telemetry() {
   printf '%s\n' \
     "rss_bytes=${rss_out}" \
     "metal_in_use_bytes=${metal_out}" \
-    "swap_used_bytes=${swap_used_bytes:-}"
+    "swap_used_bytes=${swap_used_bytes:-}" \
+    "process_status=${status}"
 }
 
 darwin_main() {
@@ -788,7 +822,7 @@ esac
 os=$(uname -s 2>/dev/null || echo unknown)
 if [ "$mode" = "telemetry" ] && [ "$os" != "Darwin" ]; then
   echo "mem.sh: telemetry is Darwin Metal in-use and vm.swapusage; fields are empty on this OS" >&2
-  printf '%s\n' "rss_bytes=" "metal_in_use_bytes=" "swap_used_bytes="
+  printf '%s\n' "rss_bytes=" "metal_in_use_bytes=" "swap_used_bytes=" "process_status=missing"
   exit 0
 fi
 if [ "$os" = "Darwin" ]; then

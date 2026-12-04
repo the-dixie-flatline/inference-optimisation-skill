@@ -6,7 +6,7 @@
   "experts_gb": 12.0,
   "top_k": 8,
   "n_experts": 256,
-  "lm_head_gb": 0.356,
+  "lm_head_gb": 0.381,
   "active_params_b": 3.0,
   "attn_layers": 10,
   "attn_heads": 16,

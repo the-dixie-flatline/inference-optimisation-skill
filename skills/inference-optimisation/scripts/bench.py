@@ -38,23 +38,28 @@ as a bearer header. It is not written to the config file, the ledger, or the log
 Decode speed probes keep a fixed `max_tokens` budget so A/B medians do not depend on how long the model talks.
 A natural stop is not required. Server usage stats are required; a response without them fails the run.
 Named sampler and thinking fields are applied first. `extra_body` deep-merges on top, so a
-user key wins, including `chat_template_kwargs`. `max_tokens`, `stream`, and usage streaming
-are forced after that merge. An explicit temperature argument (prefill is 0.0, `--long` is
-the config temperature) is applied after `extra_body`.
+user key wins at every nested dict level, including `chat_template_kwargs`. `max_tokens`,
+`stream`, and usage streaming are forced after that merge. An explicit temperature argument
+(prefill is 0.0, `--long` is the config temperature) is applied after `extra_body`. The
+ledger `sampler` is the c1 body after that merge. `long.sampler` is the long-arm body,
+which keeps the config temperature when that differs from `extra_body`.
 A run is ok only when every c1 rep is accepted. LOOP, DEGENERATE, COALESCED (a single
 content-bearing SSE event, even if usage arrives later, including one MTP verify dumped
-as one event), and IMPLAUSIBLE samples are dropped from the median. Several content-bearing
-events stay measurable when each event carries more than one token. `thinking_truncated`
-is recorded and does not drop the sample. `fail_on_cached_prefill` fails the run when any
+as one event), IMPLAUSIBLE, `thinking_truncated`, and MIXED_DECODE samples are dropped
+from the median. Several content-bearing events stay measurable when each event carries
+more than one token. `fail_on_cached_prefill` fails the run when any
 `prefill_*_cached_tokens` is greater than 0. On Darwin, `memory.telemetry` true also records
-`mem_metal_gib` and `swap_delta_mib`. Those are not added to `mem_peak_gib`.
+`mem_metal_gib`, `swap_delta_mib`, and `swap_peak_delta_mib`. Those are not added to
+`mem_peak_gib`. `cap_gib` compares the RSS probe only.
 
 Measurements (token counts come from the server's usage stats, never from streamed chunks):
   startup_s, ttft_short_ms, c1_decode (median of accepted --reps samples), c1_all, c1_samples,
   cN_aggregate (wall clock), cN_per_stream, prefill_<L> (prompt_tokens / TTFT on a unique cold prompt),
   prefill_<L>_tokens (actual usage prompt_tokens), long-context needle retrieval (--long),
   cached_tokens (sum of non-negative cache hits) and cached_token_rate (cached/prompt where both exist),
-  mem_peak_gib, flags (LOOP, DEGENERATE, COALESCED, IMPLAUSIBLE, REQ_FAIL, ON_BATTERY, MEM_CAP).
+  mem_peak_gib, mem_metal_gib, swap_delta_mib, swap_peak_delta_mib,
+  flags (LOOP, DEGENERATE, COALESCED, IMPLAUSIBLE, thinking_truncated, MIXED_DECODE,
+  CACHED_PREFILL, REQ_FAIL, ON_BATTERY, MEM_CAP).
 Results are appended to ledger.jsonl. A failed run exits non-zero.
 The server is left running after a run (the next run's launch stops it first); stop it yourself when done.
 A `cap_gib` breach logs MEMORY CAP EXCEEDED, adds MEM_CAP, and marks the run not ok. It runs `stop`
@@ -160,17 +165,47 @@ def cached_tokens_from(usage):
     return _cached_in(usage)
 
 
-def _merge_usage(previous, incoming):
-    """Fold a later SSE usage chunk without erasing an earlier cache count.
+def _merge_detail_object(previous, incoming):
+    """Keep non-negative ints the later object omitted. A present key still wins."""
+    if not isinstance(previous, dict):
+        return dict(incoming) if isinstance(incoming, dict) else {}
+    if not isinstance(incoming, dict):
+        return dict(previous)
+    merged = dict(previous)
+    merged.update(incoming)
+    for key, value in previous.items():
+        if key in incoming:
+            continue
+        number = _nonneg_int(value)
+        if number is not None:
+            merged[key] = number
+    return merged
 
-    A chunk that omits prompt_tokens_details must not replace a cached count
-    already seen. Negative counts are not stored.
+
+def _merge_usage(previous, incoming):
+    """Fold a later SSE usage chunk without erasing earlier detail counts.
+
+    A thinner ``completion_tokens_details`` keeps ``reasoning_tokens``,
+    ``accepted_prediction_tokens``, ``rejected_prediction_tokens``, and any
+    other non-negative int the new object omits. The same rule keeps a cache
+    count when ``prompt_tokens_details`` is omitted. Negative counts are not stored.
     """
     if not isinstance(incoming, dict):
         return dict(previous) if isinstance(previous, dict) else {}
     base = dict(previous) if isinstance(previous, dict) else {}
+    prev_completion = base.get("completion_tokens_details")
+    prev_prompt = base.get("prompt_tokens_details")
     merged = dict(base)
     merged.update(incoming)
+    if isinstance(prev_completion, dict):
+        if "completion_tokens_details" in incoming:
+            merged["completion_tokens_details"] = _merge_detail_object(
+                prev_completion, incoming.get("completion_tokens_details"))
+        else:
+            merged["completion_tokens_details"] = dict(prev_completion)
+    if isinstance(prev_prompt, dict) and "prompt_tokens_details" in incoming:
+        merged["prompt_tokens_details"] = _merge_detail_object(
+            prev_prompt, incoming.get("prompt_tokens_details"))
     prior = cached_tokens_from(base)
     if prior is not None and cached_tokens_from(incoming) is None:
         details = merged.get("prompt_tokens_details")
@@ -196,10 +231,9 @@ def token_count_from_payload(payload):
 
 _SAMPLER_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty")
 _EFFORTS = ("off", "low", "high", "xhigh")
-_ACCEPTED_FIELDS = ("accepted_prediction_tokens", "mtp_accepted_length", "accepted_draft_tokens")
-_REJECTED_FIELDS = ("rejected_prediction_tokens", "mtp_rejected_length", "rejected_draft_tokens")
-_RATE_FIELDS = ("acceptance_rate", "mtp_acceptance_rate", "spec_accept_rate")
+_RATE_FIELDS = ("mtp_acceptance_rate", "acceptance_rate", "spec_accept_rate")
 _TELEMETRY_KEYS = ("rss_bytes", "metal_in_use_bytes", "swap_used_bytes")
+_LAUNCHERS = ("mem.sh", "bash", "sh", "env")
 
 
 def _cfg_bool(cfg, name):
@@ -238,11 +272,12 @@ def _sampler_value(cfg, name):
 def chat_request_body(cfg, prompt, max_tokens, temperature=None):
     """JSON body for one chat completion.
 
-    Named sampler and thinking fields are applied first. `extra_body` deep-merges
-    on top and wins on keys it sets, including nested `chat_template_kwargs`.
-    `max_tokens`, `stream`, and `stream_options.include_usage` are forced after
-    that merge. When `temperature` is not None it is applied last, so prefill
-    stays at 0.0 and `--long` stays on the config temperature.
+    Named sampler and thinking fields are applied first. `extra_body` recursively
+    deep-merges on top and wins on keys it sets, including nested dicts inside
+    `chat_template_kwargs`. A nested dict keeps sibling keys the extra object
+    does not mention. `max_tokens`, `stream`, and `stream_options.include_usage`
+    are forced after that merge. When `temperature` is not None it is applied
+    last, so prefill stays at 0.0 and `--long` stays on the config temperature.
     """
     if not isinstance(cfg, dict):
         raise ValueError("config must be an object")
@@ -282,15 +317,8 @@ def chat_request_body(cfg, prompt, max_tokens, temperature=None):
     extra = cfg.get("extra_body") or {}
     if extra and not isinstance(extra, dict):
         raise ValueError("extra_body must be an object, got %r" % (extra,))
-    if isinstance(extra, dict):
-        for key, value in extra.items():
-            if key in ("chat_template_kwargs", "stream_options") and isinstance(value, dict):
-                current = body.get(key)
-                merged = dict(current) if isinstance(current, dict) else {}
-                merged.update(value)
-                body[key] = merged
-            else:
-                body[key] = value
+    if isinstance(extra, dict) and extra:
+        body = _deep_merge(body, extra)
     if temperature is not None:
         body["temperature"] = temperature
     body["max_tokens"] = max_tokens
@@ -302,80 +330,102 @@ def chat_request_body(cfg, prompt, max_tokens, temperature=None):
     return body
 
 
-def _reported_nonneg(mapping, names):
-    if not isinstance(mapping, dict):
-        return None
-    for name in names:
-        if name not in mapping:
-            continue
-        number = _nonneg_int(mapping.get(name))
-        if number is not None:
-            return number
-    return None
+def _deep_merge(base, extra):
+    """Recursive merge. `extra` wins. Nested dicts keep keys `extra` does not set."""
+    if not isinstance(extra, dict):
+        return extra
+    out = dict(base) if isinstance(base, dict) else {}
+    for key, value in extra.items():
+        current = out.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            out[key] = _deep_merge(current, value)
+        else:
+            out[key] = value
+    return out
 
 
-def _usage_reported(usage, names):
+def _named_usage(usage, name):
+    """One named count. A 0 under a different key cannot hide this name.
+
+    A 0 in ``completion_tokens_details`` does not hide a positive top-level
+    value of the same name. A positive details value wins over the top level.
+    """
     if not isinstance(usage, dict):
         return None
     details = usage.get("completion_tokens_details")
-    found = _reported_nonneg(details, names)
-    if found is not None:
-        return found
-    return _reported_nonneg(usage, names)
+    detail_val = None
+    if isinstance(details, dict) and name in details:
+        detail_val = _nonneg_int(details.get(name))
+    top_val = _nonneg_int(usage.get(name)) if name in usage else None
+    if detail_val is not None and detail_val > 0:
+        return detail_val
+    if top_val is not None and top_val > 0:
+        return top_val
+    if detail_val is not None:
+        return detail_val
+    return top_val
 
 
-def _usage_rate(usage):
-    """Acceptance rate only when the server reported one, or both accepted and rejected."""
+def _named_rate(usage, name):
+    """Explicit 0–1 rate. A 0 in details does not hide a positive top-level rate."""
     if not isinstance(usage, dict):
         return None
-    for source in (usage.get("completion_tokens_details"), usage):
-        if not isinstance(source, dict):
-            continue
-        for name in _RATE_FIELDS:
-            if name not in source:
-                continue
-            value = source.get(name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                continue
-            if 0 <= float(value) <= 1:
-                return round(float(value), 4)
-    accepted = _usage_reported(usage, _ACCEPTED_FIELDS)
-    rejected = _usage_reported(usage, _REJECTED_FIELDS)
-    if accepted is None or rejected is None:
+
+    def _rate(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        if 0 <= float(value) <= 1:
+            return round(float(value), 4)
         return None
-    total = accepted + rejected
-    if total <= 0:
-        return None
-    return round(accepted / float(total), 4)
+
+    details = usage.get("completion_tokens_details")
+    detail_val = None
+    if isinstance(details, dict) and name in details:
+        detail_val = _rate(details.get(name))
+    top_val = _rate(usage.get(name)) if name in usage else None
+    if detail_val is not None and detail_val > 0:
+        return detail_val
+    if top_val is not None and top_val > 0:
+        return top_val
+    if detail_val is not None:
+        return detail_val
+    return top_val
 
 
-def _sampler_record(cfg):
-    """Ledger sampler object. Omitted entirely when no new sampler field is set."""
-    interesting = False
+def _sampler_from_body(body):
+    """Fields the server actually received, after extra_body and a temperature override."""
+    if not isinstance(body, dict):
+        return None
     record = {}
-    if "temperature" in cfg and cfg["temperature"] is not None:
-        record["temperature"] = cfg["temperature"]
+    if "temperature" in body:
+        record["temperature"] = body["temperature"]
     for name in _SAMPLER_KEYS:
-        if name in cfg and cfg[name] is not None:
-            record[name] = cfg[name]
-            interesting = True
-    if cfg.get("reasoning_effort") is not None:
-        record["reasoning_effort"] = cfg["reasoning_effort"]
-        interesting = True
-    if "preserve_thinking" in cfg and cfg["preserve_thinking"] is not None:
-        record["preserve_thinking"] = cfg["preserve_thinking"]
-        interesting = True
-    if not interesting:
-        return None
-    return record
+        if name in body:
+            record[name] = body[name]
+    template = body.get("chat_template_kwargs")
+    if isinstance(template, dict) and template:
+        record["chat_template_kwargs"] = template
+        for name in ("enable_thinking", "reasoning_effort", "preserve_thinking"):
+            if name in template:
+                record[name] = template[name]
+    if "enable_thinking" in body:
+        record["enable_thinking"] = body["enable_thinking"]
+    return record or None
 
 
 def _mtp_record(cfg):
+    """Config labels only. oMLX applies ``mtp_fixed_depth``; this is not a server readback."""
     record = {}
     if "mtp_enabled" in cfg and cfg["mtp_enabled"] is not None:
         record["mtp_enabled"] = bool(cfg["mtp_enabled"])
     if "mtp_depth" in cfg and cfg["mtp_depth"] is not None:
-        record["mtp_depth"] = cfg["mtp_depth"]
+        depth = _as_int(cfg["mtp_depth"])
+        if depth is None or depth < 0:
+            raise ValueError("mtp_depth must be an integer >= 0, got %r" % (cfg["mtp_depth"],))
+        record["mtp_depth"] = depth
+        record["omlx_knob"] = "mtp_fixed_depth"
+    elif record:
+        record["omlx_knob"] = "mtp_fixed_depth"
     return record or None
 
 
@@ -392,6 +442,26 @@ def _parse_telemetry(text):
             continue
         fields[key] = int(raw)
     return fields
+
+
+def _rewrite_telemetry_argv(probe):
+    """Turn a mem.sh probe into telemetry without rewriting a lone target word.
+
+    ``mem.sh omlx-server auto`` becomes ``mem.sh omlx-server telemetry``.
+    ``mem.sh metal`` becomes ``mem.sh metal telemetry`` (metal is the target).
+    An argv that already ends in ``telemetry`` is left alone.
+    """
+    argv = [part for part in probe]
+    if not argv or argv[-1] == "telemetry":
+        return argv
+    modes = ("auto", "unified", "metal")
+    if argv[-1] in modes and len(argv) >= 2:
+        prev = argv[-2].rsplit("/", 1)[-1]
+        if prev not in _LAUNCHERS and not prev.startswith("-"):
+            argv[-1] = "telemetry"
+            return argv
+    argv.append("telemetry")
+    return argv
 
 
 def _telemetry_command(mcfg):
@@ -414,16 +484,45 @@ def _telemetry_command(mcfg):
         return None
     if not all(isinstance(part, str) and part for part in probe):
         return None
-    argv = list(probe)
-    if argv[-1] in ("auto", "unified", "metal"):
-        argv[-1] = "telemetry"
+    return _rewrite_telemetry_argv(probe)
+
+
+def _select_decode(ct, raw, coalesced, content, reasoning, content_tokens,
+                   reasoning_tokens, t_end, t_content):
+    """Answer-phase rate. A truncated think block is not a decode median.
+
+    No reasoning text keeps the completion formula. Reported content tokens, or
+    completion minus reasoning when that remainder is positive, use the content
+    window. A think-plus-answer stream with no token split is mixed and excluded.
+    """
+    numerator = "completion"
+    decode = None if coalesced else raw
+    mixed = False
+    has_reason = bool((reasoning or "").strip())
+    has_content = bool((content or "").strip())
+    if has_reason and not has_content:
+        return None, "none", False
+    if not has_reason:
+        return decode, numerator, False
+    content_window = (t_end - t_content) if t_content is not None and t_end > t_content else None
+    implied = None
+    if content_tokens is not None:
+        implied = content_tokens
+    elif reasoning_tokens is not None and ct > reasoning_tokens:
+        implied = ct - reasoning_tokens
     else:
-        argv.append("telemetry")
-    return argv
+        mixed = True
+    if implied is None or content_window is None:
+        return None, "mixed", True
+    numerator = "content"
+    if coalesced or implied <= 1 or content_window <= 0:
+        return None, numerator, mixed
+    return (implied - 1) / content_window, numerator, mixed
 
 
 def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_text=None,
-                   reasoning_text="", finish_reason=None, max_tokens=None):
+                   reasoning_text="", finish_reason=None, max_tokens=None,
+                   t_content=None, t_reasoning=None):
     """Turn one streamed completion into a sample.
 
     Raises ValueError when the server did not report prompt_tokens and completion_tokens.
@@ -433,8 +532,9 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_te
     The same check drops a whole MTP step that arrives as one SSE event (the oMLX
     0.8.2 `!` flood is that shape). Several content-bearing events stay measurable
     even when each event carries more than one token. There is no default bypass.
-    Reasoning-only deltas count as content-bearing events. Token splits and MTP
-    acceptance are stored only when the usage object reports them.
+    Reasoning-only deltas count as content-bearing events. ``mtp_accepted_length``
+    is stored only from a field of that name. OpenAI ``accepted_prediction_tokens``
+    stays in its own field. A truncated think block is not an answer decode.
     """
     if not isinstance(usage, dict):
         usage = {}
@@ -455,13 +555,37 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_te
     coalesced = bool(ct > 1 and events <= 1)
     content = text if content_text is None else (content_text or "")
     reasoning = reasoning_text or ""
+    if content_text is None and t_content is None:
+        t_content = t_first
     budget = _as_int(max_tokens)
     hit_budget = finish_reason == "length" or (budget is not None and ct >= budget)
     thinking_truncated = bool(hit_budget and not content.strip() and reasoning.strip())
+    reasoning_tokens = _named_usage(usage, "reasoning_tokens")
+    content_tokens = _named_usage(usage, "content_tokens")
+    length = _named_usage(usage, "mtp_accepted_length")
+    accepted_total = _named_usage(usage, "accepted_prediction_tokens")
+    draft_total = _named_usage(usage, "accepted_draft_tokens")
+    rejected_total = _named_usage(usage, "rejected_prediction_tokens")
+    explicit_rate = None
+    explicit_name = None
+    for name in _RATE_FIELDS:
+        value = _named_rate(usage, name)
+        if value is not None:
+            explicit_rate = value
+            explicit_name = name
+            break
+    decode, numerator, mixed = _select_decode(
+        ct, raw, coalesced, content, reasoning, content_tokens,
+        reasoning_tokens, t_end, t_content)
+    if thinking_truncated:
+        decode = None
+        numerator = "none"
+        mixed = False
     sample = {
         "ttft": t_first - t0,
-        "decode": None if coalesced else raw,
+        "decode": None if decode is None else decode,
         "raw_decode": None if raw is None else round(raw, 2),
+        "decode_numerator": numerator,
         "completion_tokens": ct,
         "prompt_tokens": pt,
         "cached_tokens": cached_tokens_from(usage),
@@ -475,19 +599,33 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_te
         "reasoning_chars": len(reasoning),
         "content_chars": len(content),
         "thinking_truncated": thinking_truncated,
+        "mixed_decode": mixed,
     }
-    reasoning_tokens = _usage_reported(usage, ("reasoning_tokens",))
-    content_tokens = _usage_reported(usage, ("content_tokens",))
-    accepted = _usage_reported(usage, _ACCEPTED_FIELDS)
-    rate = _usage_rate(usage)
+    if t_content is not None:
+        sample["ttft_content"] = t_content - t0
+    if t_reasoning is not None:
+        sample["ttft_reasoning"] = t_reasoning - t0
     if reasoning_tokens is not None:
         sample["reasoning_tokens"] = reasoning_tokens
     if content_tokens is not None:
         sample["content_tokens"] = content_tokens
-    if accepted is not None:
-        sample["mtp_accepted_length"] = accepted
-    if rate is not None:
-        sample["mtp_acceptance_rate"] = rate
+    if length is not None:
+        sample["mtp_accepted_length"] = length
+    if accepted_total is not None:
+        sample["accepted_prediction_tokens"] = accepted_total
+    if draft_total is not None:
+        sample["mtp_accepted_tokens"] = draft_total
+    if rejected_total is not None:
+        sample["rejected_prediction_tokens"] = rejected_total
+    if explicit_rate is not None:
+        if explicit_name == "mtp_acceptance_rate":
+            sample["mtp_acceptance_rate"] = explicit_rate
+        else:
+            sample["acceptance_rate"] = explicit_rate
+    elif accepted_total is not None and rejected_total is not None:
+        total = accepted_total + rejected_total
+        if total > 0:
+            sample["acceptance_rate"] = round(accepted_total / float(total), 4)
     return sample
 
 
@@ -503,10 +641,14 @@ def assess_sample(sample, max_tps):
         flags.append("LOOP")
     if sample.get("thinking_truncated"):
         flags.append("thinking_truncated")
+    if sample.get("mixed_decode"):
+        flags.append("MIXED_DECODE")
     decode = sample.get("decode")
     if decode is not None and decode > max_tps:
         flags.append("IMPLAUSIBLE")
-    excluded = any(name in flags for name in ("COALESCED", "DEGENERATE", "LOOP", "IMPLAUSIBLE"))
+    excluded = any(
+        name in flags
+        for name in ("COALESCED", "DEGENERATE", "LOOP", "IMPLAUSIBLE", "thinking_truncated", "MIXED_DECODE"))
     accepted = None if excluded or decode is None else round(float(decode), 2)
     return flags, accepted
 
@@ -610,6 +752,8 @@ class Server:
             self.base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"), headers=headers)
         t0 = time.monotonic()
         t_first = None
+        t_content = None
+        t_reasoning = None
         text = []
         content_parts = []
         reasoning_parts = []
@@ -635,8 +779,13 @@ class Server:
                         reasoning_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                         if content_piece or reasoning_piece:
                             event_has_payload = True
+                            now = time.monotonic()
                             if t_first is None:
-                                t_first = time.monotonic()
+                                t_first = now
+                            if content_piece and t_content is None:
+                                t_content = now
+                            if reasoning_piece and t_reasoning is None:
+                                t_reasoning = now
                         if content_piece:
                             content_parts.append(content_piece)
                             text.append(content_piece)
@@ -655,7 +804,8 @@ class Server:
         return measure_sample(
             t0, t_first, time.monotonic(), "".join(text), usage, content_events,
             content_text="".join(content_parts), reasoning_text="".join(reasoning_parts),
-            finish_reason=finish_reason, max_tokens=max_tokens)
+            finish_reason=finish_reason, max_tokens=max_tokens,
+            t_content=t_content, t_reasoning=t_reasoning)
 
     def token_count(self, text, timeout=120):
         """Token count for `text` from the server's tokenize endpoint, or None if it has none.
@@ -880,6 +1030,7 @@ class MemWatch(threading.Thread):
         self.metal_peak = None
         self.swap_first = None
         self.swap_last = None
+        self.swap_peak = None
 
     def _sample_cap(self, cap):
         """Integer probe only. Telemetry text is not a byte count and is not added."""
@@ -914,9 +1065,18 @@ class MemWatch(threading.Thread):
             if self.swap_first is None:
                 self.swap_first = swap
             self.swap_last = swap
+            self.swap_peak = swap if self.swap_peak is None else max(self.swap_peak, swap)
 
     def run(self):
+        """Sample once before the first sleep so a short spike is not missed.
+
+        swap_delta_mib is the last sample minus this t=0 baseline. A server that
+        was already resident is not a load measurement: the watch starts after
+        the process is up. swap_peak_delta_mib keeps a spike that returns to baseline.
+        """
         cap = self.mcfg.get("cap_gib", 1e9) * 2 ** 30
+        self._sample_cap(cap)
+        self._sample_telemetry()
         while not self.stop.wait(self.mcfg.get("interval_s", 3)):
             self._sample_cap(cap)
             self._sample_telemetry()
@@ -962,7 +1122,11 @@ def _ledger_sample(sample, sample_flags, accepted):
         "content_chars": sample.get("content_chars", 0),
         "thinking_truncated": bool(sample.get("thinking_truncated")),
     }
-    for key in ("reasoning_tokens", "content_tokens", "mtp_accepted_length", "mtp_acceptance_rate"):
+    for key in (
+        "reasoning_tokens", "content_tokens", "decode_numerator",
+        "mtp_accepted_length", "mtp_acceptance_rate", "acceptance_rate",
+        "accepted_prediction_tokens", "rejected_prediction_tokens", "mtp_accepted_tokens",
+    ):
         if key in sample and sample[key] is not None:
             row[key] = sample[key]
     return row
@@ -1038,7 +1202,7 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
         res.update(ok=False, error="ValueError: %s" % (exc,))
         flags.append("REQ_FAIL")
         return finish(res, flags, watch)
-    sampler = _sampler_record(cfg)
+    sampler = _sampler_from_body(chat_request_body(cfg, "", 1))
     if sampler:
         res["sampler"] = sampler
     mtp = _mtp_record(cfg)
@@ -1143,9 +1307,17 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
                 "content_chars": sample.get("content_chars", 0),
                 "thinking_truncated": bool(sample.get("thinking_truncated")),
             }
-            for key in ("reasoning_tokens", "content_tokens", "mtp_accepted_length", "mtp_acceptance_rate"):
+            for key in (
+                "reasoning_tokens", "content_tokens", "decode_numerator",
+                "mtp_accepted_length", "mtp_acceptance_rate", "acceptance_rate",
+                "accepted_prediction_tokens", "rejected_prediction_tokens", "mtp_accepted_tokens",
+            ):
                 if key in sample and sample[key] is not None:
                     long_row[key] = sample[key]
+            long_sampler = _sampler_from_body(
+                chat_request_body(cfg, "", 256, temperature=cfg.get("temperature", 0.0)))
+            if long_sampler:
+                long_row["sampler"] = long_sampler
             res["long"] = long_row
             _note_cached(cached_seen, sample["cached_tokens"])
             _note_rate(rate_pairs, sample["cached_tokens"], sample["prompt_tokens"])
@@ -1173,6 +1345,8 @@ def finish(res, flags, watch):
             res["mem_metal_gib"] = round(watch.metal_peak / 2 ** 30, 2)
         if watch.swap_first is not None and watch.swap_last is not None:
             res["swap_delta_mib"] = round((watch.swap_last - watch.swap_first) / float(2 ** 20), 2)
+        if watch.swap_first is not None and watch.swap_peak is not None:
+            res["swap_peak_delta_mib"] = round((watch.swap_peak - watch.swap_first) / float(2 ** 20), 2)
         if watch.tripped:
             flags.append("MEM_CAP")
             res["ok"] = False
@@ -1309,7 +1483,10 @@ def show(path="ledger.jsonl"):
     agg = sorted({k for d in rows for k in d if k.startswith("c") and k.endswith("_aggregate")})
     pre = sorted({k for d in rows for k in d if k.startswith("prefill_") and k[8:].isdigit()},
                  key=lambda k: int(k[8:]))
-    keys = ["c1_decode", *agg, *pre, "ttft_short_ms", "startup_s", "mem_peak_gib", "cached_tokens"]
+    keys = [
+        "c1_decode", *agg, *pre, "ttft_short_ms", "startup_s", "mem_peak_gib",
+        "mem_metal_gib", "swap_delta_mib", "cached_tokens",
+    ]
     widths = [max(len(key), 14) for key in keys]
     print("name".ljust(24) + "".join(key.rjust(width) for key, width in zip(keys, widths)) + "  flags")
     for row in rows:

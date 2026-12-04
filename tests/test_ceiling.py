@@ -550,6 +550,44 @@ class DecodeCeilingTest(unittest.TestCase):
         self.assertIn("KV cap: 2048 tokens", text)
         self.assertIn("excluded from dense_gb and experts_gb", text)
         self.assertIn("layer_visit_multiplier stays 1", text)
+        self.assertAlmostEqual(model["lm_head_gb"], 0.381)
+
+    def test_indexer_budget_aliases_kv_cap_and_layers_change_prefill(self):
+        base = _dense({
+            "kv_bytes_per_token": 20480,
+            "attn_layers": 10,
+            "attn_heads": 16,
+            "head_dim": 256,
+            "active_params_b": 3,
+            "mfu": 0.5,
+            "peak_tflops": 20,
+            "indexer_compress_ratio": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_n_heads": 4,
+        })
+        capped = dict(base, kv_cap_tokens=2048)
+        alias = dict(base, indexer_budget=2048)
+        self.assertEqual(ceiling._kv_context(capped, 262144), 2048)
+        self.assertEqual(ceiling._kv_context(alias, 262144), 2048)
+        self.assertAlmostEqual(
+            ceiling.step_bytes_gb(capped, 0, 262144, 1),
+            ceiling.step_bytes_gb(alias, 0, 262144, 1))
+        self.assertGreater(
+            ceiling.step_bytes_gb(base, 0, 262144, 1),
+            ceiling.step_bytes_gb(alias, 0, 262144, 1))
+        ceiling.validate(dict(capped, indexer_budget=2048))
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            ceiling.validate(dict(capped, indexer_budget=4096))
+        wide = dict(capped, indexer_layers=10)
+        narrow = dict(capped, indexer_layers=1)
+        self.assertGreater(
+            ceiling.prefill_ceiling(narrow, 262144),
+            ceiling.prefill_ceiling(wide, 262144))
+        text = ceiling.render(alias)
+        self.assertIn("KV cap: 2048 tokens", text)
+        self.assertIn("KV cap source: indexer_budget", text)
+        self.assertNotIn("KV cap source: indexer_budget", ceiling.render(capped))
 
 
 if __name__ == "__main__":

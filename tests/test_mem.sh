@@ -73,7 +73,7 @@ uname_log=$tmp/uname.log
 : >"$uname_log"
 
 # Fixture pids must not be this shell or its parent: mem.sh skips those.
-for collided in 4242 7 100 101 102 103 104 105 77961 20 10 11; do
+for collided in 4242 7 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 77961 20 10 11; do
   if [ "$collided" = "$$" ] || [ "$collided" = "$PPID" ]; then
     echo "fixture pid $collided collided with the test shell" >&2
     exit 1
@@ -293,6 +293,12 @@ cat >"$tmp/ps-match" << 'EOF'
    106 7000 python3 -m mlx_vlm.server
    107 1111 python3 -c print
    108 2222 python3 -m mlx_vlm_extra.server
+   109 3000 uv run mlx_vlm.server --port 8080
+   110 3100 /Users/x/.venv/bin/mlx_vlm.server
+   111 3200 /Users/x/.venv/bin/mlx_vlm.generate
+   112 3300 /Users/x/Python.framework/Versions/3.12/bin/Python -m mlx_vlm.server
+   113 4000 tail -f /tmp/mlx_vlm.log
+   114 4100 uv run python -c import mlx_vlm
 EOF
 printf '%s\n' '77961 19417952 omlx-server   ' >"$tmp/ps-live"
 
@@ -318,10 +324,10 @@ RSS_4242=$((19398656 * 1024))
 RSS_LIVE=$((19417952 * 1024))
 RSS_OMLX=$((32768 * 1024))
 RSS_MLX_LM=$((8000 * 1024))
-RSS_MLX_VLM=$((7000 * 1024))
+RSS_MLX_VLM=$(((7000 + 3000 + 3100 + 3200 + 3300) * 1024))
 RSS_VLLM=$((9000 * 1024))
 RSS_WIN=$((512 * 1024))
-RSS_INFER=$(((19398656 + 32768 + 8000 + 9000 + 7000) * 1024))
+RSS_INFER=$(((19398656 + 32768 + 8000 + 9000 + 7000 + 3000 + 3100 + 3200 + 3300) * 1024))
 RSS_TWO=$(((19398656 + 512) * 1024))
 PAGEOUTS_LIVE=$((5327 * 16384))
 SWAPOUTS_LIVE=$((16 * 16384))
@@ -348,10 +354,10 @@ forbidden=$(grep -nE \
   'declare[[:space:]]+-A|typeset[[:space:]]+-A|(^|[^[:alnum:]_])(mapfile|readarray|coproc)([^[:alnum:]_]|$)|\$\{[^}]+,,|\$\{[^}]+\^\^|\|&|<<<|(^|[^[:alnum:]_])read[[:space:]]+-a' \
   "$MEM" || true)
 if [ -z "$forbidden" ]; then
-  assert_ok "no bash 4 syntax"
+  assert_ok "bash 3.2 compatible syntax"
 else
   fail=$((fail + 1))
-  printf 'FAIL no bash 4 syntax\n%s\n' "$forbidden" >&2
+  printf 'FAIL bash 3.2 compatible syntax\n%s\n' "$forbidden" >&2
 fi
 
 if grep -q 'ioreg -r -d 1 -c IOAccelerator' "$MEM"; then
@@ -571,8 +577,11 @@ assert_eq "basename omlx is omlx serve only" "$RSS_OMLX" "$cap_out"
 darwin mlx_lm
 assert_eq "python -m mlx_lm.server counts" "$RSS_MLX_LM" "$cap_out"
 darwin mlx_vlm
-assert_eq "python -m mlx_vlm.server counts" "$RSS_MLX_VLM" "$cap_out"
+assert_eq "mlx_vlm matches server, generate, uv, and Python -m" "$RSS_MLX_VLM" "$cap_out"
 assert_not_in "mlx_vlm does not include mlx_vlm_extra" "$((2222 * 1024))" "$cap_out"
+assert_not_in "mlx_vlm does not include python -c" "$((1111 * 1024))" "$cap_out"
+assert_not_in "mlx_vlm does not include a log path" "$((4000 * 1024))" "$cap_out"
+assert_not_in "uv python -c is not mlx_vlm" "$((4100 * 1024))" "$cap_out"
 darwin mlx_lm
 assert_eq "mlx_lm does not match mlx_vlm.server" "$RSS_MLX_LM" "$cap_out"
 darwin python
@@ -595,6 +604,7 @@ assert_not_in "inference does not add the python -c process" "$((1111 * 1024))" 
 
 darwin omlx-server telemetry
 assert_eq "telemetry exit" "0" "$cap_ec"
+assert_eq "telemetry process status" "ok" "$(kv "$cap_out" process_status)"
 assert_eq "telemetry rss" "$RSS_4242" "$(kv "$cap_out" rss_bytes)"
 assert_eq "telemetry metal in use" "$IN_USE_IDLE" "$(kv "$cap_out" metal_in_use_bytes)"
 assert_eq "telemetry swap" "262144" "$(kv "$cap_out" swap_used_bytes)"
@@ -607,6 +617,7 @@ assert_not_in "auto stdout is not key=value" "rss_bytes" "$cap_out"
 
 darwin srv telemetry
 assert_eq "telemetry miss still exits 0" "0" "$cap_ec"
+assert_eq "telemetry miss process status" "missing" "$(kv "$cap_out" process_status)"
 assert_eq "telemetry miss leaves rss empty" "" "$(kv "$cap_out" rss_bytes)"
 assert_eq "telemetry miss still reports metal" "$IN_USE_IDLE" "$(kv "$cap_out" metal_in_use_bytes)"
 assert_in "telemetry miss warns" "no process matched 'srv'" "$cap_err"
@@ -762,6 +773,18 @@ unset SWAP_EXIT
 SWAP_VALUE='total = 1024.00M  used = 0.00M  free = 1024.00M  (encrypted)' darwin --report 4242
 assert_eq "real zero swap bytes" "0" "$(kv "$cap_out" swap_used_bytes)"
 assert_eq "real zero swap human" "0 B" "$(kv "$cap_out" swap_used)"
+unset SWAP_VALUE
+SWAP_VALUE='total = 2048.00M  used = 1234.56M  free = 813.44M' darwin --report 4242
+assert_eq "decimal megabyte swap" "1294529987" "$(kv "$cap_out" swap_used_bytes)"
+unset SWAP_VALUE
+SWAP_VALUE='total = 8.00G  used = 1.50G  free = 6.50G' darwin --report 4242
+assert_eq "decimal gigabyte swap" "1610612736" "$(kv "$cap_out" swap_used_bytes)"
+unset SWAP_VALUE
+SWAP_VALUE='total = 1024,00M  used = 12,50M  free = 1011,50M' darwin --report 4242
+assert_eq "comma decimal swap" "13107200" "$(kv "$cap_out" swap_used_bytes)"
+unset SWAP_VALUE
+SWAP_VALUE='total = 8192.00M  used = 1,234.56M  free = 6957.44M' darwin --report 4242
+assert_eq "thousands comma swap" "1294529987" "$(kv "$cap_out" swap_used_bytes)"
 unset SWAP_VALUE
 
 # Darwin --pid must not read a Linux DRM tree.
@@ -981,6 +1004,7 @@ assert_eq "linux telemetry exit" "0" "$cap_ec"
 assert_eq "linux telemetry rss empty" "" "$(kv "$cap_out" rss_bytes)"
 assert_eq "linux telemetry metal empty" "" "$(kv "$cap_out" metal_in_use_bytes)"
 assert_eq "linux telemetry swap empty" "" "$(kv "$cap_out" swap_used_bytes)"
+assert_eq "linux telemetry process status" "missing" "$(kv "$cap_out" process_status)"
 assert_not_in "linux telemetry is not an error integer" "error" "$cap_out"
 
 printf '\npassed %s failed %s\n' "$pass" "$fail"
