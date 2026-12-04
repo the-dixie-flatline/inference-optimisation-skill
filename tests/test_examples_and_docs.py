@@ -37,6 +37,29 @@ FULLY = {1, 3, 5, 9, 11, 13, 19, 22, 30, 31, 35, 36}
 PARTIAL = {4, 7, 8, 14, 16, 21, 23, 24, 28}
 NOT_ADDRESSED = {32}
 NOT_APPLICABLE = {2, 6, 10, 12, 15, 17, 18, 20, 25, 26, 27, 29, 33, 34}
+# Fork issues filed for the rows that are still open. The value is the issue number
+# on the-dixie-flatline/inference-optimisation-skill.
+FORK_ISSUE = {
+    4: 12,
+    7: 9,
+    8: 9,
+    10: 14,
+    12: 14,
+    14: 10,
+    15: 15,
+    16: 15,
+    17: 15,
+    18: 14,
+    20: 15,
+    21: 8,
+    23: 9,
+    24: 8,
+    26: 13,
+    28: 11,
+    32: 7,
+    33: 14,
+    34: 14,
+}
 REMAINING = {
     4: ("compare", "soak", "equiv", "--json", "GitHub Actions"),
     7: ("results/apple-m4-pro-inkling-2-mini/", "OLLAMA_NUM_PARALLEL"),
@@ -217,10 +240,30 @@ class ExampleAndDocTests(unittest.TestCase):
         row, calls, server, sentinel, _stop, _marker = self._run_existing_shaped(with_stop=False)
         self.assertIn("MEM_CAP", row["flags"])
         self.assertFalse(row["ok"])
-        self.assertGreater(row["mem_peak_gib"], 90)
+        # One byte over cap_gib GiB. The ledger rounds to 90.00, and the flag
+        # is what proves the comparison used bytes rather than a whole extra GiB.
+        self.assertEqual(row["mem_peak_gib"], 90.0)
         self.assertEqual(len(row["c1_all"]), 1)
         self._assert_process_calls(calls, extra_ok=())
         self._assert_still_alive(server, sentinel)
+
+    def test_cap_gib_plus_one_byte_does_not_trip(self):
+        with open(EXISTING, encoding="utf-8") as handle:
+            cap = json.load(handle)["memory"]["cap_gib"]
+        row, calls, server, sentinel, _stop, _marker = self._run_existing_shaped(
+            with_stop=False, probe_bytes=int(cap) + 1, expect_trip=False)
+        self.assertTrue(row["ok"])
+        self.assertNotIn("MEM_CAP", row.get("flags", []))
+        self.assertLess(row.get("mem_peak_gib", 0), 1)
+        self._assert_process_calls(calls, extra_ok=())
+        self._assert_still_alive(server, sentinel)
+
+    def test_process_call_check_allows_a_skills_path(self):
+        probe = ["bash", "skills/inference-optimisation/scripts/mem.sh", "omlx-server", "auto"]
+        self._probe = probe
+        self._assert_process_calls([probe], extra_ok=())
+        with self.assertRaises(AssertionError):
+            self._assert_process_calls([["kill", "-TERM", "1"]], extra_ok=())
 
     def test_cap_breach_with_stop_runs_that_command_only(self):
         row, calls, server, sentinel, stop, marker = self._run_existing_shaped(with_stop=True)
@@ -252,6 +295,13 @@ class ExampleAndDocTests(unittest.TestCase):
         self.assertNotIn("still the upstream snapshot", text)
         self.assertIn("fda968e", text)
         self.assertIn("b82a0f0a7d88c799b11308d26706270b6b622d12", text)
+        self.assertIn("landed through", text)
+        self.assertNotIn("`main` is the merge", text)
+        self.assertNotIn("bench.py`, and `mem.sh` in this tree are those harness commits", text)
+        self.assertIn("708e45e98599c26648edaeebc54c1eb78bfdb821", text)
+        self.assertIn("cap-breach docstring", text)
+        self.assertNotIn("authentication off", text)
+        self.assertIn("allow_unauthenticated_inference", text)
         for sha in MERGE_COMMITS:
             self.assertIn(sha, text, sha)
 
@@ -291,7 +341,24 @@ class ExampleAndDocTests(unittest.TestCase):
                     self.assertIn(snippet, absent, (number, snippet))
             else:
                 self.assertTrue(status.startswith("N/A."), status[:80])
+            if number in FORK_ISSUE:
+                link = "the-dixie-flatline/inference-optimisation-skill#%d" % FORK_ISSUE[number]
+                self.assertIn(link, status, number)
+                self.assertIn("/issues/%d" % FORK_ISSUE[number], status, number)
         self.assertEqual(sorted(found), list(range(1, 37)))
+        for issue in range(7, 16):
+            self.assertIn(
+                "the-dixie-flatline/inference-optimisation-skill#%d" % issue,
+                self._sync(),
+            )
+
+    def test_skill_lock_rule_matches_queue(self):
+        with open(SKILL_PATH, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("sleep 0.01", text)
+        self.assertIn("/proc/<pid>/cmdline", text)
+        self.assertIn("empty cmdline", text)
+        self.assertNotIn("An empty, non-numeric, or recycled pid", text)
 
     def test_markdown_does_not_say_scripts_are_still_upstream(self):
         for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -376,7 +443,7 @@ class ExampleAndDocTests(unittest.TestCase):
                 self.assertIsInstance(part, str, (path, key))
                 self.assertTrue(part, (path, key))
 
-    def _run_existing_shaped(self, with_stop):
+    def _run_existing_shaped(self, with_stop, probe_bytes=None, expect_trip=True):
         # Isolated cwd so ledger.jsonl is not the repo's.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -401,8 +468,11 @@ class ExampleAndDocTests(unittest.TestCase):
         self.addCleanup(self._close_server, server, thread)
         url = "http://127.0.0.1:%d" % server.server_address[1]
 
-        over = int((cfg["memory"]["cap_gib"] + 1) * (2 ** 30))
-        probe = [sys.executable, "-c", "print(%d)" % over]
+        if probe_bytes is None:
+            # One byte above cap_gib * 1024**3. A whole extra GiB would still
+            # trip a comparison that forgot the unit conversion.
+            probe_bytes = int(cfg["memory"]["cap_gib"] * (1024 ** 3)) + 1
+        probe = [sys.executable, "-c", "print(%d)" % int(probe_bytes)]
         cfg["base_url"] = url
         cfg["prefill_lengths"] = []
         cfg["concurrency"] = 1
@@ -442,8 +512,12 @@ class ExampleAndDocTests(unittest.TestCase):
             self.fail("bench.py exited: %s\n%s" % (exc, err.getvalue()))
         self.assertNotIn("Traceback", out.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
-        self.assertEqual(code, 1, out.getvalue())
-        self.assertIn("MEMORY CAP EXCEEDED", out.getvalue())
+        if expect_trip:
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("MEMORY CAP EXCEEDED", out.getvalue())
+        else:
+            self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+            self.assertNotIn("MEMORY CAP EXCEEDED", out.getvalue())
         with open(os.path.join(tmp.name, "ledger.jsonl"), encoding="utf-8") as handle:
             row = json.loads(handle.readline())
         self._probe = probe
@@ -455,15 +529,13 @@ class ExampleAndDocTests(unittest.TestCase):
         allowed = {tuple(self._probe)}
         for extra in extra_ok:
             allowed.add(tuple(extra))
+        banned = ("kill", "pkill", "killall", "docker")
         for call in calls:
-            blob = " ".join(str(part) for part in call).lower()
-            self.assertNotIn("kill", blob, call)
-            self.assertNotIn("pkill", blob, call)
-            self.assertNotIn("killall", blob, call)
-            self.assertNotIn("docker", blob, call)
             if call and call[0] == "pmset":
                 continue
             self.assertIn(tuple(call), allowed, call)
+            for part in call:
+                self.assertNotIn(os.path.basename(str(part)), banned, call)
 
     def _assert_still_alive(self, server, sentinel):
         url, thread = server

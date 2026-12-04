@@ -31,13 +31,22 @@ lock_owner_is_us() {
   [ "$owner" = "$$" ]
 }
 
-# Live only when ps shows this pid is still queue.sh and it is not us.
-# An empty ps line is retried, and on Linux /proc/<pid>/cmdline is read
-# before the pid is treated as gone. kill -0 cannot tell "no such process"
-# from "not permitted", and a recycled pid of an unrelated process must not
-# wedge the queue.
+# Live only when this pid is still queue.sh and it is not us.
+# ps is read once. An empty line is read again immediately. There is no
+# sleep between those two reads: a dead pid's ps is empty on macOS, and a
+# delay here would stall every takeover. BSD ps -p does not print a blank
+# command for a live process, so two empty reads mean the pid is gone
+# unless a cmdline file says otherwise.
+# If the second read is still empty:
+#   a readable cmdline that contains queue.sh is live (Linux);
+#   a readable empty cmdline is not live (zombie, kernel thread);
+#   a missing or unreadable cmdline is not live (macOS, or the pid is gone).
+# A non-empty command that does not contain queue.sh is stale on the first
+# read. cmdline cannot revive it. kill -0 cannot tell "no such process"
+# from "not permitted".
+# QUEUE_PROC overrides /proc so a test can supply a cmdline file. Unset, it is /proc.
 pid_is_stale() {
-  local holder cmd
+  local holder cmd proc_root
   holder=$1
   case "$holder" in
     ''|*[!0-9]*)
@@ -47,32 +56,32 @@ pid_is_stale() {
   if [ "$holder" = "$$" ]; then
     return 0
   fi
+  proc_root=${QUEUE_PROC:-/proc}
   cmd=$(COLUMNS=512 ps -p "$holder" -o command= 2>/dev/null || true)
   case "$cmd" in
     *queue.sh*)
       return 1
       ;;
   esac
-  # A transient empty ps answer is not proof the pid is gone. Retry once,
-  # and on Linux read /proc when ps printed nothing.
-  if [ -z "$cmd" ]; then
-    cmd=$(COLUMNS=512 ps -p "$holder" -o command= 2>/dev/null || true)
+  if [ -n "$cmd" ]; then
+    return 0
+  fi
+  cmd=$(COLUMNS=512 ps -p "$holder" -o command= 2>/dev/null || true)
+  case "$cmd" in
+    *queue.sh*)
+      return 1
+      ;;
+  esac
+  if [ -n "$cmd" ]; then
+    return 0
+  fi
+  if [ -r "$proc_root/$holder/cmdline" ]; then
+    cmd=$(tr '\0' ' ' < "$proc_root/$holder/cmdline" 2>/dev/null || true)
     case "$cmd" in
       *queue.sh*)
         return 1
         ;;
     esac
-    if [ -z "$cmd" ] && [ -r "/proc/$holder/cmdline" ]; then
-      cmd=$(tr '\0' ' ' < "/proc/$holder/cmdline" 2>/dev/null || true)
-      case "$cmd" in
-        *queue.sh*)
-          return 1
-          ;;
-      esac
-      if [ -z "$cmd" ]; then
-        return 1
-      fi
-    fi
   fi
   return 0
 }
