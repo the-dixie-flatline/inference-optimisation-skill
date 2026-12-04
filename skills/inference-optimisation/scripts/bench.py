@@ -32,18 +32,23 @@ as a bearer header. It is not written to the config file, the ledger, or the log
 
 Decode speed probes keep a fixed `max_tokens` budget so A/B medians do not depend on how long the model talks.
 A natural stop is not required. Server usage stats are required; a response without them fails the run.
+`extra_body` is merged first and cannot turn off `max_tokens`, `stream`, or usage streaming.
+A run is ok only when every c1 rep is accepted. LOOP, DEGENERATE, COALESCED (a single content-bearing
+SSE event, even if usage arrives later), and IMPLAUSIBLE samples are dropped from the median.
 
 Measurements (token counts come from the server's usage stats, never from streamed chunks):
   startup_s, ttft_short_ms, c1_decode (median of accepted --reps samples), c1_all, c1_samples,
   cN_aggregate (wall clock), cN_per_stream, prefill_<L> (prompt_tokens / TTFT on a unique cold prompt),
   prefill_<L>_tokens (actual usage prompt_tokens), long-context needle retrieval (--long),
-  cached_tokens (sum of usage prompt_tokens_details.cached_tokens, or top-level cached_tokens),
+  cached_tokens (sum of non-negative cache hits) and cached_token_rate (cached/prompt where both exist),
   mem_peak_gib, flags (LOOP, DEGENERATE, COALESCED, IMPLAUSIBLE, REQ_FAIL, ON_BATTERY, MEM_CAP).
 Results are appended to ledger.jsonl. A failed run exits non-zero.
 The server is left running after a run (the next run's launch stops it first); stop it yourself when done.
 
 `aa` reads a ledger of back-to-back runs of one unchanged config and prints the noise floor: how often a
 no-change run beats both neighbours, and the margin a real win has to clear before "beats both controls" means anything.
+The floor is never negative (0 when no middle run beat its better neighbour). Failed rows stay in ledger order
+and are not paired with the runs on either side.
 """
 import glob
 import json
@@ -57,6 +62,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -98,20 +104,63 @@ def _as_int(value):
     return None
 
 
+_CACHE_FIELDS = ("cached_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens")
+
+
+def _nonneg_int(value):
+    number = _as_int(value)
+    if number is None or number < 0:
+        return None
+    return number
+
+
+def _cached_in(mapping):
+    """First non-negative cache count among the known field names, or None."""
+    if not isinstance(mapping, dict):
+        return None
+    for name in _CACHE_FIELDS:
+        if name not in mapping:
+            continue
+        number = _nonneg_int(mapping.get(name))
+        if number is not None:
+            return number
+    return None
+
+
 def cached_tokens_from(usage):
     """Prefix-cache hits from an OpenAI-style usage object.
 
-    oMLX 0.8.x and current OpenAI put the count at prompt_tokens_details.cached_tokens.
-    Older servers used a top-level cached_tokens. The nested field wins when both are present.
+    oMLX and current OpenAI put the count at prompt_tokens_details.cached_tokens.
+    ``cache_read_input_tokens`` and ``prompt_cache_hit_tokens`` count when those
+    fields are absent. A top-level field is the fallback. Negative counts are ignored.
+    The nested object wins when it actually carries a non-negative count.
     """
     if not isinstance(usage, dict):
         return None
-    details = usage.get("prompt_tokens_details")
-    if isinstance(details, dict):
-        nested = _as_int(details.get("cached_tokens"))
-        if nested is not None:
-            return nested
-    return _as_int(usage.get("cached_tokens"))
+    nested = _cached_in(usage.get("prompt_tokens_details"))
+    if nested is not None:
+        return nested
+    return _cached_in(usage)
+
+
+def _merge_usage(previous, incoming):
+    """Fold a later SSE usage chunk without erasing an earlier cache count.
+
+    A chunk that omits prompt_tokens_details must not replace a cached count
+    already seen. Negative counts are not stored.
+    """
+    if not isinstance(incoming, dict):
+        return dict(previous) if isinstance(previous, dict) else {}
+    base = dict(previous) if isinstance(previous, dict) else {}
+    merged = dict(base)
+    merged.update(incoming)
+    prior = cached_tokens_from(base)
+    if prior is not None and cached_tokens_from(incoming) is None:
+        details = merged.get("prompt_tokens_details")
+        details = dict(details) if isinstance(details, dict) else {}
+        details["cached_tokens"] = prior
+        merged["prompt_tokens_details"] = details
+    return merged
 
 
 def token_count_from_payload(payload):
@@ -128,13 +177,15 @@ def token_count_from_payload(payload):
     return None
 
 
-def measure_sample(t0, t_first, t_end, text, usage):
+def measure_sample(t0, t_first, t_end, text, usage, content_events=1):
     """Turn one streamed completion into a sample.
 
     Raises ValueError when the server did not report prompt_tokens and completion_tokens.
-    A completion that arrives in one chunk (decode window under MIN_DECODE_WINDOW) is coalesced:
-    the rate is None, not (completion_tokens - 1) / microseconds. That is the oMLX 0.8.2 failure
-    where 64 '!' characters were scored at hundreds of thousands of tok/s.
+    A completion dumped in a single content-bearing SSE event is coalesced: the rate
+    kept for the median is None. That stays true when the usage frame arrives later
+    than MIN_DECODE_WINDOW, which is how a one-chunk dump was scored as a real decode.
+    Several content events inside a short window stay measurable; raw_decode is recorded
+    either way so a dropped sample can still be inspected.
     """
     if not isinstance(usage, dict):
         usage = {}
@@ -144,12 +195,17 @@ def measure_sample(t0, t_first, t_end, text, usage):
         raise ValueError("completion missing token usage")
     if t_first is None:
         t_first = t_end
+    try:
+        events = int(content_events)
+    except (TypeError, ValueError):
+        events = 1
     window = t_end - t_first
-    coalesced = bool(ct > 1 and window < MIN_DECODE_WINDOW)
-    decode = ((ct - 1) / window) if ct > 1 and not coalesced else None
+    raw = ((ct - 1) / window) if ct > 1 and window > 0 else None
+    coalesced = bool(ct > 1 and events <= 1)
     return {
         "ttft": t_first - t0,
-        "decode": decode,
+        "decode": None if coalesced else raw,
+        "raw_decode": None if raw is None else round(raw, 2),
         "completion_tokens": ct,
         "prompt_tokens": pt,
         "cached_tokens": cached_tokens_from(usage),
@@ -158,6 +214,7 @@ def measure_sample(t0, t_first, t_end, text, usage):
         "t_end": t_end,
         "text": text,
         "decode_window": window,
+        "content_events": events,
         "coalesced": coalesced,
     }
 
@@ -168,16 +225,64 @@ def assess_sample(sample, max_tps):
     text = sample.get("text") or ""
     if sample.get("coalesced"):
         flags.append("COALESCED")
-    if degenerate(text):
+    if degenerate(text, completion_tokens=sample.get("completion_tokens")):
         flags.append("DEGENERATE")
     if looping(text):
         flags.append("LOOP")
     decode = sample.get("decode")
     if decode is not None and decode > max_tps:
         flags.append("IMPLAUSIBLE")
-    excluded = "COALESCED" in flags or "DEGENERATE" in flags or "IMPLAUSIBLE" in flags
+    excluded = any(name in flags for name in ("COALESCED", "DEGENERATE", "LOOP", "IMPLAUSIBLE"))
     accepted = None if excluded or decode is None else round(float(decode), 2)
     return flags, accepted
+
+
+class AuthError(Exception):
+    """HTTP 401 or 403. The message names api_key_env and never the token or response body."""
+
+    def __init__(self, status, env_name):
+        self.status = status
+        self.env_name = env_name or ""
+        shown = self.env_name or "(unset)"
+        super().__init__("HTTP %s from the server; check api_key_env %s" % (status, shown))
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if parts.port is not None:
+        port = parts.port
+    elif scheme == "https":
+        port = 443
+    else:
+        port = 80
+    return (scheme, host, port)
+
+
+def _drop_auth(req):
+    for attr in ("headers", "unredirected_hdrs"):
+        bag = getattr(req, attr, None)
+        if not isinstance(bag, dict):
+            continue
+        for key in list(bag.keys()):
+            if str(key).lower() == "authorization":
+                del bag[key]
+
+
+class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Drop Authorization when a redirect leaves the original scheme/host/port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = urllib.request.HTTPRedirectHandler.redirect_request(
+            self, req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old_url = getattr(req, "full_url", None) or req.get_full_url()
+        new_url = getattr(new, "full_url", None) or new.get_full_url()
+        if _origin(old_url) != _origin(new_url):
+            _drop_auth(new)
+        return new
 
 
 class Server:
@@ -185,37 +290,58 @@ class Server:
         self.cfg = cfg
         self.base = cfg.get("base_url", "http://127.0.0.1:8000").rstrip("/")
         self.auth = _bearer_headers(cfg)
+        self.opener = urllib.request.build_opener(_StripAuthOnCrossHostRedirect)
         self._tokenize_attempt = None
         self._tokenize_unsupported = False
 
+    def _open(self, req, timeout):
+        try:
+            return self.opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as err:
+            code = err.code
+            try:
+                err.close()
+            except Exception:
+                pass
+            path = urllib.parse.urlparse(getattr(req, "full_url", "") or "").path
+            if code in (401, 403):
+                raise AuthError(code, self.cfg.get("api_key_env") or "") from None
+            raise ValueError("HTTP %s from %s" % (code, path or req.full_url)) from None
+
     def get(self, path, timeout=5):
         req = urllib.request.Request(self.base + path, headers=dict(self.auth))
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            raise ValueError("HTTP %s from %s" % (e.code, path)) from None
+        with self._open(req, timeout) as response:
+            return json.loads(response.read() or b"{}")
 
     def healthy(self):
         try:
             return bool(self.get("/v1/models").get("data"))
+        except AuthError:
+            raise
         except Exception:
             return False
 
     def chat(self, prompt, max_tokens, temperature=None, timeout=7200):
         """Stream one chat completion. Returns ttft, decode tok/s, and server usage counts.
 
-        `max_tokens` is always sent. Speed probes use a fixed budget; they do not wait for a natural stop.
+        `max_tokens`, `stream`, and usage streaming are applied after `extra_body`, so a
+        caller cannot turn those off. Speed probes use a fixed budget; they do not wait
+        for a natural stop.
         """
         body = {
             "model": self.cfg["model"],
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "stream": True,
-            "stream_options": {"include_usage": True},
             "temperature": self.cfg.get("temperature", 0.6) if temperature is None else temperature,
         }
-        body.update(self.cfg.get("extra_body") or {})
+        extra = self.cfg.get("extra_body") or {}
+        if isinstance(extra, dict):
+            body.update(extra)
+        body["max_tokens"] = max_tokens
+        body["stream"] = True
+        options = body.get("stream_options")
+        options = dict(options) if isinstance(options, dict) else {}
+        options["include_usage"] = True
+        body["stream_options"] = options
         headers = {"Content-Type": "application/json"}
         headers.update(self.auth)
         req = urllib.request.Request(
@@ -224,9 +350,10 @@ class Server:
         t_first = None
         text = []
         usage = {}
+        content_events = 0
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                for raw in r:
+            with self._open(req, timeout) as response:
+                for raw in response:
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
                         continue
@@ -234,21 +361,25 @@ class Server:
                     if data == "[DONE]":
                         break
                     ev = json.loads(data)
-                    if ev.get("usage"):
-                        usage = ev["usage"]
-                    for ch in ev.get("choices") or []:
-                        delta = ch.get("delta") or {}
+                    if isinstance(ev.get("usage"), dict):
+                        usage = _merge_usage(usage, ev["usage"])
+                    event_has_content = False
+                    for choice in ev.get("choices") or []:
+                        delta = choice.get("delta") or {}
                         piece = (delta.get("content") or "") + (
                             delta.get("reasoning_content") or delta.get("reasoning") or "")
                         if piece:
+                            event_has_content = True
                             if t_first is None:
                                 t_first = time.monotonic()
                             text.append(piece)
-        except urllib.error.HTTPError as e:
-            raise ValueError("HTTP %s from /v1/chat/completions" % e.code) from None
+                    if event_has_content:
+                        content_events += 1
+        except AuthError:
+            raise
         except urllib.error.URLError:
             raise ValueError("request failed for /v1/chat/completions") from None
-        return measure_sample(t0, t_first, time.monotonic(), "".join(text), usage)
+        return measure_sample(t0, t_first, time.monotonic(), "".join(text), usage, content_events)
 
     def token_count(self, text, timeout=120):
         """Token count for `text` from the server's tokenize endpoint, or None if it has none.
@@ -260,19 +391,27 @@ class Server:
         if self._tokenize_unsupported:
             return None
         attempts = self._tokenize_attempt or _TOKENIZE_ATTEMPTS
+        saw_auth = None
         for path, kind in attempts:
             try:
                 payload = self._post_json(path, _tokenize_payload(self.cfg.get("model"), kind, text), timeout)
+            except AuthError as err:
+                saw_auth = err
+                continue
             except Exception:
                 continue
             count = token_count_from_payload(payload)
-            if count is None:
+            if count is None or count <= 0:
                 continue
             self._tokenize_attempt = ((path, kind),)
             return count
         if self._tokenize_attempt:
             return None
         self._tokenize_unsupported = True
+        if saw_auth is not None:
+            log("tokenize endpoint returned HTTP %s; check api_key_env %s" % (
+                saw_auth.status, saw_auth.env_name or "(unset)"))
+            return None
         log("tokenize endpoint unavailable; sizing prompts at %.1f tokens/word" % WORD_TOKENS)
         return None
 
@@ -281,24 +420,39 @@ class Server:
         headers.update(self.auth)
         req = urllib.request.Request(
             self.base + path, data=json.dumps(payload).encode("utf-8"), headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
+        with self._open(req, timeout) as response:
+            raw = response.read()
         if not raw:
             return {}
         return json.loads(raw.decode("utf-8"))
 
 
+def _token_rejected(key):
+    """True for a blank token or one that could inject header lines."""
+    if key.strip() == "":
+        return True
+    for ch in key:
+        if ord(ch) < 32 or ord(ch) == 127:
+            return True
+    return False
+
+
 def _bearer_headers(cfg):
     """Authorization header from cfg['api_key_env'], or {} when that name is unset.
 
-    Exits when the name is set but the variable is missing or empty. The token is not logged.
+    Exits when the name is set but the variable is missing, empty, whitespace-only,
+    or contains control characters. The token is not logged.
     """
     name = cfg.get("api_key_env") or ""
     if not name:
         return {}
-    key = os.environ.get(name) or ""
-    if not key:
+    if name not in os.environ:
         sys.exit("api_key_env is set but $%s is empty" % name)
+    key = os.environ.get(name)
+    if key is None or key == "":
+        sys.exit("api_key_env is set but $%s is empty" % name)
+    if _token_rejected(key):
+        sys.exit("api_key_env $%s is not a usable token" % name)
     return {"Authorization": "Bearer " + key}
 
 
@@ -314,21 +468,42 @@ def _tokenize_payload(model, kind, text):
     return {"content": text}
 
 
-def degenerate(text, min_chars=16, dominant=0.85):
+def _longest_run(compact):
+    best = 1 if compact else 0
+    run = 1
+    for index in range(1, len(compact)):
+        if compact[index] == compact[index - 1]:
+            run += 1
+            if run > best:
+                best = run
+        else:
+            run = 1
+    return best
+
+
+def degenerate(text, min_chars=16, dominant=0.85, completion_tokens=None):
     """Degenerate-output flag for responses that have no words.
 
-    looping() only sees word n-grams, so 64 '!' characters (the oMLX 0.8.2 activation-dtype failure)
-    sail through it. A long run of one or two characters, or one character covering `dominant` of
-    the non-space text, is the same failure.
+    looping() only sees word n-grams, so a flood of '!' characters sails through it.
+    Whitespace-only and empty bodies with completion_tokens > 1 are the same failure.
+    A pure single-character run is flagged from 8 characters up, so ``!`` * 15 counts
+    even though it is shorter than `min_chars`. The check is the run ratio (the whole
+    compact string is one repeated character), not a 1- or 2-character alphabet: a
+    banner underline or a binary string uses few code points without being one glyph
+    repeated. `dominant` is retained so older callers keep working; a 0.85 character
+    share false-flags those strings, so it is not the gate.
     """
-    compact = "".join(ch for ch in text if not ch.isspace())
-    if len(compact) < min_chars:
-        return False
-    distinct = len(set(compact))
-    if distinct <= 2:
+    del min_chars, dominant  # run ratio replaced the alphabet and 85% share tests
+    ct = _as_int(completion_tokens)
+    body = text or ""
+    if ct is not None and ct > 1 and not body.strip():
         return True
-    top = max(compact.count(ch) for ch in set(compact))
-    return top / len(compact) >= dominant
+    compact = "".join(ch for ch in body if not ch.isspace())
+    if len(compact) < 8:
+        return False
+    if len(set(compact)) != 1:
+        return False
+    return _longest_run(compact) / float(len(compact)) >= 1.0
 
 
 def looping(text, n=8, thresh=0.5):
@@ -373,10 +548,10 @@ def sized_document(srv, tokens, seed, needles=3):
     counted = srv.token_count(prompt) if srv is not None else None
     if counted is None:
         return prompt, codes, {"source": "estimate", "tokenizer_tokens": None, "n_words": n_words}
-    for _ in range(6):
-        if counted <= 0 or target <= 0:
+    for _ in range(8):
+        if counted is None or counted <= 0 or target <= 0:
             break
-        if abs(counted - target) <= max(8, int(target * 0.05)):
+        if abs(counted - target) <= target * 0.05:
             break
         scaled = int(n_words * target / float(counted))
         if scaled == n_words:
@@ -389,7 +564,22 @@ def sized_document(srv, tokens, seed, needles=3):
         counted = srv.token_count(prompt)
         if counted is None:
             return prompt, codes, {"source": "estimate", "tokenizer_tokens": None, "n_words": n_words}
-    return prompt, codes, {"source": "tokenize", "tokenizer_tokens": counted, "n_words": n_words}
+    return prompt, codes, {
+        "source": _size_source(counted, target),
+        "tokenizer_tokens": counted,
+        "n_words": n_words,
+    }
+
+
+def _size_source(counted, target):
+    """'tokenize' only when the endpoint's count landed within 5% of the target."""
+    if counted is None:
+        return "estimate"
+    if target <= 0:
+        return "tokenize" if counted == 0 else "tokenize-unconverged"
+    if abs(counted - target) <= target * 0.05:
+        return "tokenize"
+    return "tokenize-unconverged"
 
 
 def on_ac():
@@ -416,6 +606,8 @@ class MemWatch(threading.Thread):
         while not self.stop.wait(self.mcfg.get("interval_s", 3)):
             try:
                 proc = subprocess.run(self.mcfg["probe"], capture_output=True, text=True, timeout=30)
+                if proc.returncode != 0:
+                    continue
                 b = int(proc.stdout.strip() or 0)
             except Exception:
                 continue
@@ -427,8 +619,27 @@ class MemWatch(threading.Thread):
 
 
 def _note_cached(bucket, value):
-    if isinstance(value, int) and not isinstance(value, bool):
-        bucket.append(value)
+    number = _nonneg_int(value)
+    if number is not None:
+        bucket.append(number)
+
+
+def _note_rate(pairs, cached, prompt):
+    cached_n = _nonneg_int(cached)
+    prompt_n = _nonneg_int(prompt)
+    if cached_n is None or prompt_n is None:
+        return
+    pairs.append((cached_n, prompt_n))
+
+
+def _cached_rate(pairs):
+    """sum(cached) / sum(prompt) over samples that reported both, or None."""
+    if not pairs:
+        return None
+    prompt_total = sum(prompt for _cached, prompt in pairs)
+    if prompt_total <= 0:
+        return None
+    return round(sum(cached for cached, _prompt in pairs) / float(prompt_total), 4)
 
 
 def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_plausible_tps=None):
@@ -456,7 +667,14 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
         if watch:
             watch.start()
         deadline = t0 + cfg.get("health_timeout_s", 900)
-        while not srv.healthy():
+        while True:
+            try:
+                if srv.healthy():
+                    break
+            except AuthError as err:
+                res.update(ok=False, error=str(err))
+                flags.append("AUTH")
+                return finish(res, flags, watch)
             if time.monotonic() > deadline or (watch and watch.tripped):
                 res.update(ok=False, error="server did not become healthy")
                 return finish(res, flags, watch)
@@ -464,18 +682,25 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
         res["startup_s"] = round(time.monotonic() - t0, 1)
         log("healthy after", res["startup_s"], "s")
     else:
-        if not srv.healthy():
+        try:
+            up = srv.healthy()
+        except AuthError as err:
+            res.update(ok=False, error=str(err))
+            flags.append("AUTH")
+            return finish(res, flags, watch)
+        if not up:
             sys.exit("server not reachable and no launch command given")
         if watch:
             watch.start()
     max_tps = float(cfg.get("max_plausible_tps", DEFAULT_MAX_TPS))
     cached_seen = []
+    rate_pairs = []
+    c1 = []
     try:
         srv.chat("Say hello.", 16)  # warm-up (not measured)
         ready = srv.chat("Reply with the single word: ready", 8)
         res["ttft_short_ms"] = round(ready["ttft"] * 1000, 1)
 
-        c1 = []
         c1_samples = []
         c1_cached = []
         flag_samples = []
@@ -486,7 +711,7 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
                 flags.append(flag)
             if accepted is not None:
                 c1.append(accepted)
-            if "DEGENERATE" in sample_flags or "COALESCED" in sample_flags:
+            if any(name in sample_flags for name in ("DEGENERATE", "COALESCED", "LOOP", "IMPLAUSIBLE")):
                 flag_samples.append({
                     "prompt": i % len(PROMPTS),
                     "chars": len(sample["text"]),
@@ -495,12 +720,15 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
                 })
             c1_cached.append(sample["cached_tokens"])
             _note_cached(cached_seen, sample["cached_tokens"])
+            _note_rate(rate_pairs, sample["cached_tokens"], sample["prompt_tokens"])
             c1_samples.append({
                 "decode": accepted,
+                "raw_decode": sample.get("raw_decode"),
                 "prompt_tokens": sample["prompt_tokens"],
                 "completion_tokens": sample["completion_tokens"],
                 "cached_tokens": sample["cached_tokens"],
                 "coalesced": bool(sample["coalesced"]),
+                "content_events": sample.get("content_events"),
                 "decode_window_s": round(sample["decode_window"], 4),
                 "flags": sample_flags,
             })
@@ -526,6 +754,7 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
                 per_stream.append(accepted)
                 cn_cached.append(sample["cached_tokens"])
                 _note_cached(cached_seen, sample["cached_tokens"])
+                _note_rate(rate_pairs, sample["cached_tokens"], sample["prompt_tokens"])
                 if accepted is not None and sample.get("completion_tokens"):
                     usable.append(sample)
             res["c%d_per_stream" % n] = per_stream
@@ -548,12 +777,13 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
             res["prefill_%s_tokenizer_tokens" % length] = info["tokenizer_tokens"]
             res["prefill_%s_cached_tokens" % length] = sample["cached_tokens"]
             _note_cached(cached_seen, sample["cached_tokens"])
+            _note_rate(rate_pairs, sample["cached_tokens"], sample["prompt_tokens"])
             log("prefill ~%s" % length, res["prefill_%s" % length], "tok/s over", actual, "tokens",
                 "sized via", info["source"])
 
         if long_ctx:
             prompt, codes, info = sized_document(srv, long_ctx, seed=7)
-            sample = srv.chat(prompt, 256, temperature=0.0)
+            sample = srv.chat(prompt, 256, temperature=cfg.get("temperature", 0.0))
             sample_flags, accepted = assess_sample(sample, max_tps)
             for flag in sample_flags:
                 flags.append(flag)
@@ -570,14 +800,18 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
                 "retrieval": "%d/%d" % (found, len(codes)),
             }
             _note_cached(cached_seen, sample["cached_tokens"])
+            _note_rate(rate_pairs, sample["cached_tokens"], sample["prompt_tokens"])
             log("long", res["long"])
         res["cached_tokens"] = sum(cached_seen) if cached_seen else None
-        res["ok"] = bool(c1)
+        res["cached_token_rate"] = _cached_rate(rate_pairs)
+        res["ok"] = len(c1) >= reps
     except Exception as e:
         res.update(ok=False, error="%s: %s" % (type(e).__name__, e))
         flags.append("REQ_FAIL")
         if cached_seen and "cached_tokens" not in res:
             res["cached_tokens"] = sum(cached_seen)
+        if "cached_token_rate" not in res:
+            res["cached_token_rate"] = _cached_rate(rate_pairs)
     return finish(res, flags, watch)
 
 
@@ -610,53 +844,105 @@ def quantile(values, p):
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
 
 
+def _floor_points(vals):
+    """(value, ok, line) in ledger order. A bare number is an ok sample."""
+    points = []
+    for index, item in enumerate(vals):
+        if isinstance(item, dict) and ("ok" in item or "value" in item):
+            value = item.get("value")
+            ok = bool(item.get("ok")) and isinstance(value, (int, float)) and not isinstance(value, bool)
+            line = item.get("line", index + 1)
+            points.append((value, ok, line))
+        else:
+            ok = isinstance(item, (int, float)) and not isinstance(item, bool)
+            points.append((item, ok, index + 1))
+    return points
+
+
 def noise_floor(vals):
     """How often an unchanged series beats both neighbours, and the margin that clears those false wins.
 
-    `vals` is one metric from consecutive runs of the same config, in run order. The middle run of any
-    three identical runs is strictly the fastest about one time in three, so 'beats both controls' on
-    its own keeps about a third of changes that do nothing. `floor_pct` is the largest such win over
-    the better neighbour, in percent. Require a candidate to beat its better control by more than that.
+    `vals` is one metric from consecutive runs of the same config, in run order. Entries may be
+    numbers or ``{"value", "ok", "line"}`` rows. A triplet that contains a failed row is skipped;
+    neighbours are never paired across that gap. `floor_pct` is the largest *positive* win over
+    the better neighbour, in percent, or 0 when no middle run beat its better neighbour.
     """
-    n = len(vals)
-    med = quantile(vals, 0.5) if n else None
+    points = _floor_points(vals)
+    n = len(points)
+    ok_vals = [value for value, ok, _line in points if ok]
+    med = quantile(ok_vals, 0.5) if ok_vals else None
     spread = None
-    if med:
-        spread = 100.0 * (quantile(vals, 0.9) - quantile(vals, 0.1)) / med
+    if ok_vals and med:
+        spread = 100.0 * (quantile(ok_vals, 0.9) - quantile(ok_vals, 0.1)) / med
+    elif ok_vals and med == 0:
+        spread = 0.0
     wins = []
     over = []
-    for i in range(1, n - 1):
-        if vals[i] > vals[i - 1] and vals[i] > vals[i + 1]:
-            wins.append(i)
-        den = max(vals[i - 1], vals[i + 1])
+    compared = 0
+    for index in range(1, n - 1):
+        left, mid, right = points[index - 1], points[index], points[index + 1]
+        if not (left[1] and mid[1] and right[1]):
+            continue
+        compared += 1
+        if mid[0] > left[0] and mid[0] > right[0]:
+            wins.append(mid[2])
+        den = max(left[0], right[0])
         if den > 0:
-            over.append(vals[i] / den - 1)
+            over.append(mid[0] / float(den) - 1.0)
+    positive = [item for item in over if item > 0]
+    if positive:
+        floor = 100.0 * max(positive)
+    elif n >= 3:
+        floor = 0.0
+    else:
+        floor = None
     return {
         "runs": n,
         "median": med,
-        "min": min(vals) if n else None,
-        "max": max(vals) if n else None,
+        "min": min(ok_vals) if ok_vals else None,
+        "max": max(ok_vals) if ok_vals else None,
         "spread_p10_p90_pct": spread,
         "triplets": max(0, n - 2),
+        "compared": compared,
         "false_wins": len(wins),
-        "false_win_runs": [i + 1 for i in wins],
-        "floor_pct": (100.0 * max(over) if over else None),
+        "false_win_runs": list(wins),
+        "floor_pct": floor,
     }
 
 
+def _fmt_num(value):
+    if value is None:
+        return 0.0
+    return value
+
+
 def format_noise_floor(summary, metric):
-    if not summary["triplets"]:
+    if summary["runs"] < 3:
         return "need at least 3 runs to compare neighbours (found %s)" % summary["runs"]
+    compared = summary.get("compared", summary["triplets"])
+    floor = summary["floor_pct"]
+    if floor is None:
+        floor = 0.0
+    if compared:
+        win_pct = 100.0 * summary["false_wins"] / compared
+        win_line = (
+            "no-change runs that beat both neighbours: %d of %d (%.0f%%; chance alone gives about 33%%)"
+            % (summary["false_wins"], compared, win_pct))
+    else:
+        win_line = (
+            "no-change runs that beat both neighbours: 0 of 0 "
+            "(no comparable triplet; failed rows were not paired across)")
     lines = [
         "%d runs of the same config, %s: median %.2f (min %.2f, max %.2f, p10-p90 spread %.1f%%)" % (
-            summary["runs"], metric, summary["median"], summary["min"], summary["max"],
-            summary["spread_p10_p90_pct"] or 0.0),
-        "no-change runs that beat both neighbours: %d of %d (%.0f%%; chance alone gives about 33%%)" % (
-            summary["false_wins"], summary["triplets"], 100.0 * summary["false_wins"] / summary["triplets"]),
-        "noise floor (largest no-change win over the better neighbour): %.2f%%" % summary["floor_pct"],
+            summary["runs"], metric, _fmt_num(summary["median"]), _fmt_num(summary["min"]),
+            _fmt_num(summary["max"]), _fmt_num(summary["spread_p10_p90_pct"])),
+        win_line,
+        "noise floor (largest no-change win over the better neighbour): %.2f%%" % floor,
     ]
-    if summary["floor_pct"] is not None:
-        recommend = math.ceil(summary["floor_pct"] * 10) / 10.0
+    if summary["false_wins"] == 0:
+        lines.append("no no-change run beat its better neighbour")
+    elif floor > 0:
+        recommend = math.ceil(floor * 10) / 10.0
         lines.append(
             "=> accept a candidate only if it beats its better control by more than %.1f%%, "
             "and repeat any win that is close to that" % recommend)
@@ -670,9 +956,10 @@ def show(path="ledger.jsonl"):
     pre = sorted({k for d in rows for k in d if k.startswith("prefill_") and k[8:].isdigit()},
                  key=lambda k: int(k[8:]))
     keys = ["c1_decode", *agg, *pre, "ttft_short_ms", "startup_s", "mem_peak_gib", "cached_tokens"]
-    print("name".ljust(24) + "".join(k[:13].rjust(14) for k in keys) + "  flags")
+    widths = [max(len(key), 14) for key in keys]
+    print("name".ljust(24) + "".join(key.rjust(width) for key, width in zip(keys, widths)) + "  flags")
     for row in rows:
-        cells = "".join(str(row.get(k, "-"))[:13].rjust(14) for k in keys)
+        cells = "".join(str(row.get(key, "-"))[:width].rjust(width) for key, width in zip(keys, widths))
         print(row["name"][:24].ljust(24) + cells + "  " + ",".join(row.get("flags", [])))
 
 
@@ -687,15 +974,22 @@ def aa(argv):
             skip.update((i, i + 1))
     positional = [arg for i, arg in enumerate(argv) if i not in skip and not arg.startswith("-")]
     path = positional[0] if positional else "ledger.jsonl"
+    kept = []
     with open(path, encoding="utf-8") as handle:
-        rows = [json.loads(line) for line in handle if line.strip()]
-    rows = [row for row in rows
-            if str(row.get("name", "")).startswith(name) and row.get("ok") and row.get(metric) is not None]
-    if len(rows) < 5:
-        print("need at least 5 ok runs with %s (found %d); 10 or more is better" % (metric, len(rows)),
+        for line_no, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not str(row.get("name", "")).startswith(name):
+                continue
+            value = row.get(metric)
+            ok = bool(row.get("ok")) and isinstance(value, (int, float)) and not isinstance(value, bool)
+            kept.append({"value": value, "ok": ok, "line": line_no})
+    if len(kept) < 5:
+        print("need at least 5 runs with %s (found %d); 10 or more is better" % (metric, len(kept)),
               file=sys.stderr)
         return 1
-    summary = noise_floor([row[metric] for row in rows])
+    summary = noise_floor(kept)
     print(format_noise_floor(summary, metric))
     return 0
 
