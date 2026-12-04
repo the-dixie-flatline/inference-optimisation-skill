@@ -51,7 +51,7 @@ fi
 
 # Ignore caller-supplied bench knobs so a leftover COUNTER or BENCH_SLEEP cannot
 # change this run.
-unset COUNTER BENCH_SLEEP BENCH_FLAGS ARGV_OUT SPAWN_CHILD GRAND_PID ACTIVE OVERLAPS
+unset COUNTER BENCH_SLEEP BENCH_FLAGS ARGV_OUT SPAWN_CHILD GRAND_PID ACTIVE OVERLAPS QUEUE_PROC
 export QUEUE_LOCK="$TMP/queue.lock"
 export BENCH="$TMP/bench.py"
 export TRACE="$TMP/trace"
@@ -245,6 +245,10 @@ printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
 (cd "$TMP" && run_q "$BIN" one >"$TMP/q3.log" 2>&1) || { say "FAIL: stale lock wedged the queue"; fail=1; }
 grep -q "QUEUE_DONE" "$TMP/q3.log" || { say "FAIL: stale takeover did not finish"; fail=1; }
 lock_free || { say "FAIL: stale takeover left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: stale takeover left the reclaim directory"
+  fail=1
+fi
 if ls "$QUEUE_LOCK".d.stale.* >/dev/null 2>&1; then
   say "FAIL: stale takeover left a renamed lock behind"
   fail=1
@@ -281,6 +285,10 @@ while [ "$stampede_i" -lt 22 ]; do
   }
 done
 lock_free || { say "FAIL: stampede left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: stampede left the reclaim directory"
+  fail=1
+fi
 unset BENCH_SLEEP
 clear_active
 
@@ -565,6 +573,419 @@ if ls "$parent"/PWNED2* >/dev/null 2>&1; then
   say "FAIL: nested traversal wrote outside the experiment directory"
   fail=1
 fi
+
+unset BENCH_SLEEP BENCH_FLAGS ARGV_OUT
+rm -f "$TRACE"
+: > "$TRACE"
+
+start_queue_sleeper() {
+  printf '%s\n' 'sleep 60' > "$TMP/live-queue.sh"
+  chmod +x "$TMP/live-queue.sh"
+  bash "$TMP/live-queue.sh" >/dev/null 2>&1 &
+  sleeper_pid=$!
+  bg_add "$sleeper_pid"
+}
+
+say "16. an empty pid file published during the grace is not stolen"
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK".d.stale.*
+start_queue_sleeper
+if ! COLUMNS=512 ps -p "$sleeper_pid" -o command= | grep -q 'queue.sh'; then
+  say "FAIL: sleeper command does not contain queue.sh"
+  fail=1
+fi
+mkdir -p "$QUEUE_LOCK.d"
+(
+  sleep 0.08
+  printf '%s\n' "$sleeper_pid" > "$QUEUE_LOCK.d/pid"
+) &
+grace_pub=$!
+bg_add "$grace_pub"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-grace.log" 2>&1) &
+grace_q=$!
+bg_add "$grace_q"
+if ! wait_for 30 grep -q "waiting for lock held by pid $sleeper_pid" "$TMP/q-grace.log"; then
+  say "FAIL: grace did not wait for the published queue.sh"
+  fail=1
+fi
+if grep -q '^start ' "$TRACE"; then
+  say "FAIL: bench started while the grace holder was live"
+  fail=1
+fi
+kill "$sleeper_pid" 2>/dev/null || true
+wait "$sleeper_pid" 2>/dev/null || true
+if ! deadline_wait 15 "$grace_q"; then
+  say "FAIL: grace waiter did not finish after the holder exited"
+  fail=1
+  kill "$grace_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-grace.log" || { say "FAIL: grace waiter did not pass"; fail=1; }
+
+say "17. an empty pid file is claimed only after the grace"
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK".d.stale.*
+mkdir -p "$QUEUE_LOCK.d"
+empty_start=$(python3 -c 'import time; print("%.3f" % time.time())')
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-empty-pid.log" 2>&1) &
+empty_q=$!
+bg_add "$empty_q"
+if ! deadline_wait 8 "$empty_q"; then
+  say "FAIL: empty pid file wedged the queue"
+  fail=1
+  kill "$empty_q" 2>/dev/null || true
+fi
+empty_end=$(python3 -c 'import time; print("%.3f" % time.time())')
+if ! python3 -c 'import sys; d=float(sys.argv[2])-float(sys.argv[1]); sys.exit(0 if 0.2 <= d <= 5.0 else 1)' "$empty_start" "$empty_end"; then
+  say "FAIL: empty-pid claim was outside the grace window ($empty_start to $empty_end)"
+  fail=1
+fi
+grep -q "QUEUE_DONE" "$TMP/q-empty-pid.log" || { say "FAIL: empty-pid claim did not pass"; fail=1; }
+
+# ps on PATH is replaced for the liveness cases. The real binary is exec'd
+# once a call is not one of the scripted answers.
+REAL_PS=$(command -v ps)
+rm -f "$BIN/ps"
+cat > "$BIN/ps" <<EOF
+#!/bin/sh
+real='$REAL_PS'
+countf='$TMP/ps.count'
+modef='$TMP/ps.mode'
+textf='$TMP/ps.text'
+is_command=0
+for arg in "\$@"; do
+  case "\$arg" in
+    command=) is_command=1 ;;
+  esac
+done
+if [ "\$is_command" -eq 1 ]; then
+  n=0
+  if [ -f "\$countf" ]; then
+    n=\$(cat "\$countf" 2>/dev/null || true)
+  fi
+  case "\$n" in
+    ''|*[!0-9]*) n=0 ;;
+  esac
+  n=\$((n + 1))
+  printf '%s\n' "\$n" > "\$countf"
+  mode=\$(cat "\$modef" 2>/dev/null || true)
+  case "\$mode" in
+    blank-then-real)
+      if [ "\$n" -eq 1 ]; then
+        exit 0
+      fi
+      ;;
+    always-empty)
+      exit 0
+      ;;
+    always-text)
+      cat "\$textf"
+      exit 0
+      ;;
+  esac
+fi
+exec "\$real" "\$@"
+EOF
+chmod +x "$BIN/ps"
+
+say "18. one empty ps line does not steal a live queue.sh"
+printf '%s\n' 'blank-then-real' > "$TMP/ps.mode"
+rm -f "$TMP/ps.count"
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK".d.stale.*
+: > "$TRACE"
+start_queue_sleeper
+mkdir -p "$QUEUE_LOCK.d"
+printf '%s\n' "$sleeper_pid" > "$QUEUE_LOCK.d/pid"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-transient-ps.log" 2>&1) &
+transient_q=$!
+bg_add "$transient_q"
+if ! wait_for 30 grep -q "waiting for lock held by pid $sleeper_pid" "$TMP/q-transient-ps.log"; then
+  say "FAIL: a single empty ps line stole a live queue.sh"
+  fail=1
+fi
+if grep -q '^start ' "$TRACE"; then
+  say "FAIL: bench started on a transient empty ps line"
+  fail=1
+fi
+kill "$sleeper_pid" 2>/dev/null || true
+wait "$sleeper_pid" 2>/dev/null || true
+if ! deadline_wait 15 "$transient_q"; then
+  say "FAIL: transient-ps waiter did not finish after the holder exited"
+  fail=1
+  kill "$transient_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-transient-ps.log" || { say "FAIL: transient-ps waiter did not pass"; fail=1; }
+
+say "19. a readable empty cmdline is taken over"
+printf '%s\n' 'always-empty' > "$TMP/ps.mode"
+rm -f "$TMP/ps.count"
+export QUEUE_PROC="$TMP/procroot"
+rm -rf "$QUEUE_PROC" "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK".d.stale.*
+mkdir -p "$QUEUE_PROC/424242" "$QUEUE_LOCK.d"
+: > "$QUEUE_PROC/424242/cmdline"
+printf '%s\n' '424242' > "$QUEUE_LOCK.d/pid"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-empty-cmd.log" 2>&1) &
+empty_cmd_q=$!
+bg_add "$empty_cmd_q"
+if ! deadline_wait 8 "$empty_cmd_q"; then
+  say "FAIL: empty cmdline wedged the queue"
+  fail=1
+  kill "$empty_cmd_q" 2>/dev/null || true
+fi
+if grep -q 'waiting for lock held by pid 424242' "$TMP/q-empty-cmd.log"; then
+  say "FAIL: empty cmdline was treated as a live queue.sh"
+  fail=1
+fi
+grep -q "QUEUE_DONE" "$TMP/q-empty-cmd.log" || { say "FAIL: empty-cmdline takeover did not pass"; fail=1; }
+
+say "20. cmdline containing queue.sh holds until it is cleared"
+printf '%s\n' 'always-empty' > "$TMP/ps.mode"
+rm -f "$TMP/ps.count"
+rm -rf "$QUEUE_PROC" "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK".d.stale.*
+mkdir -p "$QUEUE_PROC/424243" "$QUEUE_LOCK.d"
+printf '%s\n' 'bash queue.sh' > "$QUEUE_PROC/424243/cmdline"
+printf '%s\n' '424243' > "$QUEUE_LOCK.d/pid"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-cmdline-live.log" 2>&1) &
+cmdline_q=$!
+bg_add "$cmdline_q"
+if ! wait_for 20 grep -q 'waiting for lock held by pid 424243' "$TMP/q-cmdline-live.log"; then
+  say "FAIL: cmdline holder was not waited on"
+  fail=1
+fi
+if ! kill -0 "$cmdline_q" 2>/dev/null; then
+  say "FAIL: queue.sh cmdline was stolen"
+  fail=1
+fi
+: > "$QUEUE_PROC/424243/cmdline"
+if ! deadline_wait 8 "$cmdline_q"; then
+  say "FAIL: cleared cmdline did not release the waiter"
+  fail=1
+  kill "$cmdline_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-cmdline-live.log" || { say "FAIL: cleared-cmdline takeover did not pass"; fail=1; }
+
+say "21. a non-queue ps line is stale even when cmdline says queue.sh"
+printf '%s\n' 'always-text' > "$TMP/ps.mode"
+printf '%s\n' 'sleep 30' > "$TMP/ps.text"
+rm -f "$TMP/ps.count"
+rm -rf "$QUEUE_PROC" "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK".d.stale.*
+mkdir -p "$QUEUE_PROC/515151" "$QUEUE_LOCK.d"
+printf '%s\n' 'bash queue.sh' > "$QUEUE_PROC/515151/cmdline"
+printf '%s\n' '515151' > "$QUEUE_LOCK.d/pid"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-recycled.log" 2>&1) &
+recycled_q=$!
+bg_add "$recycled_q"
+if ! deadline_wait 8 "$recycled_q"; then
+  say "FAIL: non-queue ps line wedged on cmdline"
+  fail=1
+  kill "$recycled_q" 2>/dev/null || true
+fi
+if grep -q 'waiting for lock held by pid 515151' "$TMP/q-recycled.log"; then
+  say "FAIL: cmdline revived a non-queue ps line"
+  fail=1
+fi
+grep -q "QUEUE_DONE" "$TMP/q-recycled.log" || { say "FAIL: recycled-pid takeover did not pass"; fail=1; }
+unset QUEUE_PROC
+
+say "22. a dead reclaimer's directory is recovered"
+rm -f "$TMP/ps.mode" "$TMP/ps.count"
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim" "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*
+mkdir -p "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim"
+printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
+printf '%s\n' 99999998 > "$QUEUE_LOCK.d.reclaim/pid"
+printf 'stuck\n' > "$QUEUE_LOCK.d.reclaim/KEEP"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-dead-reclaim.log" 2>&1) &
+dead_reclaim_q=$!
+bg_add "$dead_reclaim_q"
+if ! deadline_wait 15 "$dead_reclaim_q"; then
+  say "FAIL: dead reclaim directory wedged the queue"
+  fail=1
+  kill "$dead_reclaim_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-dead-reclaim.log" || { say "FAIL: dead-reclaim recovery did not pass"; fail=1; }
+lock_free || { say "FAIL: dead-reclaim recovery left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ] || [ -f "$QUEUE_LOCK.d.reclaim/KEEP" ]; then
+  say "FAIL: dead reclaim directory was not removed"
+  fail=1
+fi
+if ls "$QUEUE_LOCK".d.reclaim.stale.* >/dev/null 2>&1; then
+  say "FAIL: dead-reclaim recovery left a renamed reclaim directory"
+  fail=1
+fi
+
+say "23. a live reclaim holder is not stolen"
+rm -f "$TMP/ps.mode" "$TMP/ps.count"
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim" "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*
+: > "$TRACE"
+start_queue_sleeper
+if ! COLUMNS=512 ps -p "$sleeper_pid" -o command= | grep -q 'queue.sh'; then
+  say "FAIL: reclaim sleeper command does not contain queue.sh"
+  fail=1
+fi
+mkdir -p "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim"
+printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
+printf '%s\n' "$sleeper_pid" > "$QUEUE_LOCK.d.reclaim/pid"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-live-reclaim.log" 2>&1) &
+live_reclaim_q=$!
+bg_add "$live_reclaim_q"
+if ! wait_for 30 grep -q "waiting for reclaim held by pid $sleeper_pid" "$TMP/q-live-reclaim.log"; then
+  say "FAIL: live reclaim holder was stolen"
+  fail=1
+fi
+if grep -q '^start ' "$TRACE"; then
+  say "FAIL: bench started while the reclaim holder was live"
+  fail=1
+fi
+if [ ! -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: live reclaim directory was removed"
+  fail=1
+fi
+kill "$sleeper_pid" 2>/dev/null || true
+wait "$sleeper_pid" 2>/dev/null || true
+if ! deadline_wait 15 "$live_reclaim_q"; then
+  say "FAIL: waiter did not finish after the reclaim holder exited"
+  fail=1
+  kill "$live_reclaim_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-live-reclaim.log" || { say "FAIL: live-reclaim waiter did not pass"; fail=1; }
+lock_free || { say "FAIL: live-reclaim waiter left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: live-reclaim waiter left the reclaim directory"
+  fail=1
+fi
+
+say "24. a pre-existing reclaim.stale directory is not nested and does not wedge"
+rm -f "$TMP/ps.mode" "$TMP/ps.count"
+fn=$(sed -n '/^rename_exclusive() {/,/^}/p' "$Q")
+if [ -z "$fn" ]; then
+  say "FAIL: could not read rename_exclusive"
+  fail=1
+else
+  mkdir -p "$TMP/ren-src" "$TMP/ren-empty" "$TMP/ren-full"
+  printf 'keep\n' > "$TMP/ren-src/KEEP"
+  printf 'precious\n' > "$TMP/ren-full/precious"
+  if bash -c "$fn"'
+rename_exclusive "$1" "$2"' bash "$TMP/ren-src" "$TMP/ren-empty"; then
+    say "FAIL: rename replaced an empty directory"
+    fail=1
+  fi
+  if [ ! -d "$TMP/ren-empty" ] || [ -e "$TMP/ren-empty/KEEP" ] || [ -n "$(ls -A "$TMP/ren-empty" 2>/dev/null)" ]; then
+    say "FAIL: empty destination was not left untouched"
+    fail=1
+  fi
+  if [ ! -f "$TMP/ren-src/KEEP" ]; then
+    say "FAIL: source was moved onto the empty directory"
+    fail=1
+  fi
+  if bash -c "$fn"'
+rename_exclusive "$1" "$2"' bash "$TMP/ren-src" "$TMP/ren-full"; then
+    say "FAIL: rename nested into a non-empty directory"
+    fail=1
+  fi
+  if [ ! -f "$TMP/ren-full/precious" ] || [ -d "$TMP/ren-full/ren-src" ] || [ -e "$TMP/ren-full/KEEP" ]; then
+    say "FAIL: non-empty destination was nested or replaced"
+    fail=1
+  fi
+  if ! bash -c "$fn"'
+rename_exclusive "$1" "$2"' bash "$TMP/ren-src" "$TMP/ren-new"; then
+    say "FAIL: rename onto a missing destination failed"
+    fail=1
+  fi
+  if [ ! -f "$TMP/ren-new/KEEP" ] || [ -d "$TMP/ren-src" ]; then
+    say "FAIL: rename onto a missing destination did not move the directory"
+    fail=1
+  fi
+fi
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim" "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*
+mkdir -p "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim"
+printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
+printf '%s\n' 99999998 > "$QUEUE_LOCK.d.reclaim/pid"
+printf 'stuck\n' > "$QUEUE_LOCK.d.reclaim/KEEP"
+: > "$TRACE"
+start_queue_sleeper
+REAL_PY=$(command -v python3)
+rm -f "$BIN/python3" "$TMP/planted.once" "$TMP/planted-path"
+cat > "$BIN/python3" << EOF
+#!/bin/sh
+real='$REAL_PY'
+sleeper='$sleeper_pid'
+flag='$TMP/planted.once'
+pathf='$TMP/planted-path'
+if [ "\$1" = "-c" ]; then
+  case "\$2" in
+    *queue-rename-exclusive*)
+      if [ ! -f "\$flag" ]; then
+        printf x > "\$flag"
+        mkdir -p "\$4"
+        printf '%s\n' "\$sleeper" > "\$4/pid"
+        printf 'precious\n' > "\$4/precious"
+        printf '%s\n' "\$4" > "\$pathf"
+      fi
+      ;;
+  esac
+fi
+exec "\$real" "\$@"
+EOF
+chmod +x "$BIN/python3"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-nest.log" 2>&1) &
+nest_q=$!
+bg_add "$nest_q"
+if ! deadline_wait 15 "$nest_q"; then
+  say "FAIL: pre-existing reclaim.stale directory wedged the queue"
+  fail=1
+  kill "$nest_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-nest.log" || { say "FAIL: stale-directory recovery did not pass"; fail=1; }
+if ! kill -0 "$sleeper_pid" 2>/dev/null; then
+  say "FAIL: recovery required the leftover pid to exit"
+  fail=1
+fi
+planted=""
+if [ -f "$TMP/planted-path" ]; then
+  IFS= read -r planted < "$TMP/planted-path" || planted=""
+fi
+case "$planted" in
+  "$QUEUE_LOCK.d.reclaim.stale."[0-9]*.[0-9]*) ;;
+  *)
+    say "FAIL: collision was not the reclaim.stale.<pid>.<attempt> name ($planted)"
+    fail=1
+    ;;
+esac
+if [ -n "$planted" ]; then
+  if [ ! -f "$planted/precious" ] || [ ! -f "$planted/pid" ]; then
+    say "FAIL: leftover reclaim.stale directory was replaced"
+    fail=1
+  fi
+  if [ -d "$planted/$(basename "$QUEUE_LOCK.d.reclaim")" ] || [ -e "$planted/KEEP" ]; then
+    say "FAIL: reclaim directory was nested inside the leftover"
+    fail=1
+  fi
+  if find "$planted" -mindepth 1 -type d | grep -q .; then
+    say "FAIL: leftover reclaim.stale directory gained a nested directory"
+    fail=1
+  fi
+fi
+if grep -q "waiting for reclaim held by pid $sleeper_pid" "$TMP/q-nest.log"; then
+  say "FAIL: leftover pid was treated as the reclaim holder"
+  fail=1
+fi
+lock_free || { say "FAIL: stale-directory recovery left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: stale-directory recovery left the reclaim directory"
+  fail=1
+fi
+for stale_left in "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*; do
+  [ -e "$stale_left" ] || continue
+  if [ "$stale_left" != "$planted" ]; then
+    say "FAIL: scratch directory left behind ($stale_left)"
+    fail=1
+  fi
+done
+if ls "$QUEUE_LOCK".stale-notes.* >/dev/null 2>&1; then
+  say "FAIL: exit left the scratch-directory list behind"
+  fail=1
+fi
+rm -f "$BIN/python3"
+ln -s "$REAL_PY" "$BIN/python3"
+kill "$sleeper_pid" 2>/dev/null || true
+wait "$sleeper_pid" 2>/dev/null || true
 
 if [ "$fail" -eq 0 ]; then
   say "ALL LOCK TESTS PASSED"

@@ -44,6 +44,10 @@ Measurements (token counts come from the server's usage stats, never from stream
   mem_peak_gib, flags (LOOP, DEGENERATE, COALESCED, IMPLAUSIBLE, REQ_FAIL, ON_BATTERY, MEM_CAP).
 Results are appended to ledger.jsonl. A failed run exits non-zero.
 The server is left running after a run (the next run's launch stops it first); stop it yourself when done.
+A `cap_gib` breach logs MEMORY CAP EXCEEDED, adds MEM_CAP, and marks the run not ok. It runs `stop`
+only when that value is a non-empty argv. An absent key or an empty list does not run. `examples/config-existing-server.json` has a probe and `cap_gib` and no `stop`,
+so a breach flags the run (`MEM_CAP`) and does not stop the server. Add `stop` only when the harness
+should manage the server. The same `stop` runs before `launch`.
 
 `aa` reads a ledger of back-to-back runs of one unchanged config and prints the noise floor: how often a
 no-change run beats both neighbours, and the margin a real win has to clear before "beats both controls" means anything.
