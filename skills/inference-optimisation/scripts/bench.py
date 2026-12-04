@@ -45,8 +45,9 @@ ledger `sampler` is the c1 body after that merge. `long.sampler` is the long-arm
 which keeps the config temperature when that differs from `extra_body`.
 A run is ok only when every c1 rep is accepted. LOOP, DEGENERATE, COALESCED (a single
 content-bearing SSE event, even if usage arrives later, including one MTP verify dumped
-as one event), IMPLAUSIBLE, `thinking_truncated`, and MIXED_DECODE samples are dropped
-from the median. Several content-bearing events stay measurable when each event carries
+as one event, and one answer event that carries more than one content token after
+streamed reasoning), IMPLAUSIBLE, `thinking_truncated`, and MIXED_DECODE samples are dropped
+from the median. Several answer events stay measurable when each event carries
 more than one token. `fail_on_cached_prefill` fails the run when any
 `prefill_*_cached_tokens` is greater than 0. On Darwin, `memory.telemetry` true also records
 `mem_metal_gib`, `swap_delta_mib`, and `swap_peak_delta_mib`. Those are not added to
@@ -166,19 +167,20 @@ def cached_tokens_from(usage):
 
 
 def _merge_detail_object(previous, incoming):
-    """Keep non-negative ints the later object omitted. A present key still wins."""
-    if not isinstance(previous, dict):
-        return dict(incoming) if isinstance(incoming, dict) else {}
+    """Keep non-negative ints the later object omitted or set to null.
+
+    A present non-null key still wins, including an explicit 0. Null means
+    "not updated" and does not erase a count already recorded.
+    """
     if not isinstance(incoming, dict):
-        return dict(previous)
+        return dict(previous) if isinstance(previous, dict) else {}
+    if not isinstance(previous, dict):
+        previous = {}
     merged = dict(previous)
-    merged.update(incoming)
-    for key, value in previous.items():
-        if key in incoming:
+    for key, value in incoming.items():
+        if value is None and _nonneg_int(previous.get(key)) is not None:
             continue
-        number = _nonneg_int(value)
-        if number is not None:
-            merged[key] = number
+        merged[key] = value
     return merged
 
 
@@ -187,8 +189,9 @@ def _merge_usage(previous, incoming):
 
     A thinner ``completion_tokens_details`` keeps ``reasoning_tokens``,
     ``accepted_prediction_tokens``, ``rejected_prediction_tokens``, and any
-    other non-negative int the new object omits. The same rule keeps a cache
-    count when ``prompt_tokens_details`` is omitted. Negative counts are not stored.
+    other non-negative int the new object omits or sets to null. The same rule
+    keeps a cache count when ``prompt_tokens_details`` is omitted or nulled.
+    An explicit 0 still replaces the earlier count. Negative counts are not stored.
     """
     if not isinstance(incoming, dict):
         return dict(previous) if isinstance(previous, dict) else {}
@@ -487,13 +490,29 @@ def _telemetry_command(mcfg):
     return _rewrite_telemetry_argv(probe)
 
 
+def _split_contradicts(ct, content_tokens, reasoning_tokens, has_reason):
+    """True when the reported split cannot be an answer-token numerator.
+
+    ``reasoning_tokens`` 0 with reasoning text and no content count would
+    charge every completion token to the short answer window. Both counts
+    present must add up to ``completion_tokens``.
+    """
+    if has_reason and reasoning_tokens == 0 and content_tokens is None:
+        return True
+    if content_tokens is None or reasoning_tokens is None:
+        return False
+    return (content_tokens + reasoning_tokens) != ct
+
+
 def _select_decode(ct, raw, coalesced, content, reasoning, content_tokens,
                    reasoning_tokens, t_end, t_content):
     """Answer-phase rate. A truncated think block is not a decode median.
 
     No reasoning text keeps the completion formula. Reported content tokens, or
-    completion minus reasoning when that remainder is positive, use the content
-    window. A think-plus-answer stream with no token split is mixed and excluded.
+    completion minus reasoning when that remainder is positive and the split
+    agrees with ``completion_tokens``, use the content window. A missing,
+    zero, or contradictory split is mixed and excluded. Returns the content
+    token count used for that window, or None.
     """
     numerator = "completion"
     decode = None if coalesced else raw
@@ -501,28 +520,31 @@ def _select_decode(ct, raw, coalesced, content, reasoning, content_tokens,
     has_reason = bool((reasoning or "").strip())
     has_content = bool((content or "").strip())
     if has_reason and not has_content:
-        return None, "none", False
+        return None, "none", False, None
     if not has_reason:
-        return decode, numerator, False
+        return decode, numerator, False, None
     content_window = (t_end - t_content) if t_content is not None and t_end > t_content else None
     implied = None
-    if content_tokens is not None:
+    if _split_contradicts(ct, content_tokens, reasoning_tokens, has_reason):
+        mixed = True
+    elif content_tokens is not None:
         implied = content_tokens
     elif reasoning_tokens is not None and ct > reasoning_tokens:
         implied = ct - reasoning_tokens
     else:
         mixed = True
     if implied is None or content_window is None:
-        return None, "mixed", True
+        return None, "mixed", True, None
     numerator = "content"
     if coalesced or implied <= 1 or content_window <= 0:
-        return None, numerator, mixed
-    return (implied - 1) / content_window, numerator, mixed
+        return None, numerator, mixed, implied
+    return (implied - 1) / content_window, numerator, mixed, implied
 
 
 def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_text=None,
                    reasoning_text="", finish_reason=None, max_tokens=None,
-                   t_content=None, t_reasoning=None):
+                   t_content=None, t_reasoning=None, answer_events=None,
+                   reasoning_events=None):
     """Turn one streamed completion into a sample.
 
     Raises ValueError when the server did not report prompt_tokens and completion_tokens.
@@ -532,9 +554,12 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_te
     The same check drops a whole MTP step that arrives as one SSE event (the oMLX
     0.8.2 `!` flood is that shape). Several content-bearing events stay measurable
     even when each event carries more than one token. There is no default bypass.
-    Reasoning-only deltas count as content-bearing events. ``mtp_accepted_length``
-    is stored only from a field of that name. OpenAI ``accepted_prediction_tokens``
-    stays in its own field. A truncated think block is not an answer decode.
+    Reasoning-only deltas count as content-bearing events for the whole-stream
+    check. ``answer_events`` counts non-empty ``delta.content`` chunks. A content
+    numerator greater than 1 that arrived in one answer event is coalesced even
+    when reasoning used earlier events. ``mtp_accepted_length`` is stored only
+    from a field of that name. OpenAI ``accepted_prediction_tokens`` stays in
+    its own field. A truncated think block is not an answer decode.
     """
     if not isinstance(usage, dict):
         usage = {}
@@ -574,9 +599,17 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_te
             explicit_rate = value
             explicit_name = name
             break
-    decode, numerator, mixed = _select_decode(
+    decode, numerator, mixed, content_count = _select_decode(
         ct, raw, coalesced, content, reasoning, content_tokens,
         reasoning_tokens, t_end, t_content)
+    answer_n = _as_int(answer_events) if answer_events is not None else None
+    # One answer chunk after a streamed think is the same unmeasurable shape as
+    # a whole completion dumped in one SSE event. The total-stream check above
+    # stays: several reasoning events do not make that one answer chunk measurable.
+    if (numerator == "content" and content_count is not None and content_count > 1
+            and answer_n is not None and answer_n <= 1):
+        coalesced = True
+        decode = None
     if thinking_truncated:
         decode = None
         numerator = "none"
@@ -601,6 +634,11 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_te
         "thinking_truncated": thinking_truncated,
         "mixed_decode": mixed,
     }
+    if answer_n is not None:
+        sample["answer_events"] = answer_n
+    reason_n = _as_int(reasoning_events) if reasoning_events is not None else None
+    if reason_n is not None:
+        sample["reasoning_events"] = reason_n
     if t_content is not None:
         sample["ttft_content"] = t_content - t0
     if t_reasoning is not None:
@@ -759,6 +797,8 @@ class Server:
         reasoning_parts = []
         usage = {}
         content_events = 0
+        answer_events = 0
+        reasoning_events = 0
         finish_reason = None
         try:
             with self._open(req, timeout) as response:
@@ -773,6 +813,8 @@ class Server:
                     if isinstance(ev.get("usage"), dict):
                         usage = _merge_usage(usage, ev["usage"])
                     event_has_payload = False
+                    event_has_answer = False
+                    event_has_reasoning = False
                     for choice in ev.get("choices") or []:
                         delta = choice.get("delta") or {}
                         content_piece = delta.get("content") or ""
@@ -787,9 +829,11 @@ class Server:
                             if reasoning_piece and t_reasoning is None:
                                 t_reasoning = now
                         if content_piece:
+                            event_has_answer = True
                             content_parts.append(content_piece)
                             text.append(content_piece)
                         if reasoning_piece:
+                            event_has_reasoning = True
                             reasoning_parts.append(reasoning_piece)
                             text.append(reasoning_piece)
                         reason = choice.get("finish_reason")
@@ -797,6 +841,10 @@ class Server:
                             finish_reason = reason
                     if event_has_payload:
                         content_events += 1
+                    if event_has_answer:
+                        answer_events += 1
+                    if event_has_reasoning:
+                        reasoning_events += 1
         except AuthError:
             raise
         except urllib.error.URLError:
@@ -805,7 +853,8 @@ class Server:
             t0, t_first, time.monotonic(), "".join(text), usage, content_events,
             content_text="".join(content_parts), reasoning_text="".join(reasoning_parts),
             finish_reason=finish_reason, max_tokens=max_tokens,
-            t_content=t_content, t_reasoning=t_reasoning)
+            t_content=t_content, t_reasoning=t_reasoning,
+            answer_events=answer_events, reasoning_events=reasoning_events)
 
     def token_count(self, text, timeout=120):
         """Token count for `text` from the server's tokenize endpoint, or None if it has none.
@@ -1124,6 +1173,7 @@ def _ledger_sample(sample, sample_flags, accepted):
     }
     for key in (
         "reasoning_tokens", "content_tokens", "decode_numerator",
+        "answer_events", "reasoning_events",
         "mtp_accepted_length", "mtp_acceptance_rate", "acceptance_rate",
         "accepted_prediction_tokens", "rejected_prediction_tokens", "mtp_accepted_tokens",
     ):
@@ -1309,6 +1359,7 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
             }
             for key in (
                 "reasoning_tokens", "content_tokens", "decode_numerator",
+        "answer_events", "reasoning_events",
                 "mtp_accepted_length", "mtp_acceptance_rate", "acceptance_rate",
                 "accepted_prediction_tokens", "rejected_prediction_tokens", "mtp_accepted_tokens",
             ):

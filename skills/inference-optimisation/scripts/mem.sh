@@ -29,7 +29,8 @@
 #   ps RSS. "inference" matches basenames omlx, omlx-server, llama-server,
 #   llama-cli, mlx_lm, mlx_vlm, vllm-mlx, vllm_mlx, plus python/Python -m
 #   <module>, a console script whose name starts with the pattern and a dot
-#   (mlx_vlm.server), and `uv run` of those. python -c and mlx_lm stay out.
+#   (mlx_vlm.server), and `uv`/`uvx` of those. `--with`, `--python`, `-p`, and
+#   `--from` take an argument and are not the server. python -c and mlx_lm stay out.
 #   sysctl -n iogpu.wired_limit_mb  (0 is the default policy, not a 0-byte cap)
 #   vm_stat pageouts/swapouts are cumulative since boot.
 #   sysctl -n vm.swapusage is the swap currently in use.
@@ -243,10 +244,23 @@ read_swap_usage() {
           unit = substr(token, length(token), 1)
           token = substr(token, 1, length(token) - 1)
         }
-        if (index(token, ".") && index(token, ",")) {
-          gsub(",", "", token)
-        } else if (index(token, ",")) {
-          gsub(",", ".", token)
+        last_dot = 0
+        last_comma = 0
+        nchar = length(token)
+        for (i = 1; i <= nchar; i++) {
+          ch = substr(token, i, 1)
+          if (ch == ".") last_dot = i
+          else if (ch == ",") last_comma = i
+        }
+        if (last_dot && last_comma) {
+          if (last_comma > last_dot) {
+            gsub(/\./, "", token)
+            gsub(/,/, ".", token)
+          } else {
+            gsub(/,/, "", token)
+          }
+        } else if (last_comma) {
+          gsub(/,/, ".", token)
         }
         mult = 1
         if (unit == "K" || unit == "k") mult = 1024
@@ -383,12 +397,18 @@ collect_rss_kb() {
         pat = pats[i]
         if (name_hit(base, pat)) hit = 1
         else if (mod != "" && name_hit(mod, pat)) hit = 1
-        else if (tolower(base) == "uv") {
+        else if (tolower(base) == "uv" || tolower(base) == "uvx") {
           past_c = 0
+          skip_arg = 0
           for (j = 2; j <= ntok; j++) {
             if (past_c) continue
+            if (skip_arg) { skip_arg = 0; continue }
             if (tok[j] == "-c") { past_c = 1; continue }
             if (tok[j] == "-m" && j < ntok && name_hit(tok[j + 1], pat)) { hit = 1; break }
+            if (tok[j] == "--with" || tok[j] == "--with-editable" || tok[j] == "--python" || tok[j] == "-p" || tok[j] == "--from") {
+              skip_arg = 1
+              continue
+            }
             if (tok[j] ~ /^-/) continue
             if (is_python(base_of(tok[j]))) continue
             if (name_hit(base_of(tok[j]), pat)) { hit = 1; break }

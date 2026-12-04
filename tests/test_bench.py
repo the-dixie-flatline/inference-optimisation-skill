@@ -880,6 +880,26 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(thinned["completion_tokens_details"]["reasoning_tokens"], 3)
         self.assertEqual(thinned["completion_tokens_details"]["accepted_prediction_tokens"], 2)
         self.assertEqual(thinned["completion_tokens_details"]["cached_tokens"], 5)
+        nulled = bench._merge_usage(
+            {
+                "completion_tokens": 3,
+                "completion_tokens_details": {"reasoning_tokens": 3, "mtp_accepted_length": 4},
+                "prompt_tokens_details": {"cached_tokens": 30},
+            },
+            {
+                "completion_tokens": 12,
+                "completion_tokens_details": {"reasoning_tokens": None},
+                "prompt_tokens_details": {"cached_tokens": None},
+            },
+        )
+        self.assertEqual(nulled["completion_tokens_details"]["reasoning_tokens"], 3)
+        self.assertEqual(nulled["completion_tokens_details"]["mtp_accepted_length"], 4)
+        self.assertEqual(nulled["prompt_tokens_details"]["cached_tokens"], 30)
+        zeroed = bench._merge_usage(
+            {"completion_tokens_details": {"reasoning_tokens": 3}},
+            {"completion_tokens_details": {"reasoning_tokens": 0}},
+        )
+        self.assertEqual(zeroed["completion_tokens_details"]["reasoning_tokens"], 0)
         state = State()
         state.measured = [good_spec(
             prompt_tokens=40,
@@ -1094,6 +1114,9 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(sample["acceptance_rate"], round(8 / 12.0, 4))
         self.assertNotIn("mtp_acceptance_rate", sample)
         self.assertEqual(sample["decode_numerator"], "content")
+        self.assertEqual(sample["answer_events"], 2)
+        self.assertEqual(sample["reasoning_events"], 3)
+        self.assertFalse(sample["coalesced"])
         self.assertFalse(sample["thinking_truncated"])
         self.assertNotIn("COALESCED", sample["flags"])
         self.assertEqual(row["sampler"]["reasoning_effort"], "high")
@@ -1390,6 +1413,159 @@ class BenchTests(unittest.TestCase):
         self.assertIsNone(row["prefill_256_cached_tokens"])
         self.assertIsNone(row["prefill_512_cached_tokens"])
         self.assertNotIn("CACHED_PREFILL", row["flags"])
+
+    def test_one_answer_chunk_after_reasoning_is_coalesced(self):
+        sample = bench.measure_sample(
+            0.0, 1.0, 10.02, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "completion_tokens_details": {"content_tokens": 30, "reasoning_tokens": 70},
+            },
+            content_events=21,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=10.0,
+            t_reasoning=1.0,
+            answer_events=1,
+            reasoning_events=20,
+        )
+        self.assertEqual(sample["decode_numerator"], "content")
+        self.assertTrue(sample["coalesced"])
+        self.assertIsNone(sample["decode"])
+        self.assertEqual(sample["answer_events"], 1)
+        flags, accepted = bench.assess_sample(sample, bench.DEFAULT_MAX_TPS)
+        self.assertIn("COALESCED", flags)
+        self.assertIsNone(accepted)
+        implied = bench.measure_sample(
+            0.0, 1.0, 10.02, "think answer",
+            {"completion_tokens": 100, "prompt_tokens": 4, "reasoning_tokens": 70},
+            content_events=21,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=10.0,
+            answer_events=1,
+            reasoning_events=20,
+        )
+        self.assertTrue(implied["coalesced"])
+        self.assertIsNone(implied["decode"])
+        paced = bench.measure_sample(
+            0.0, 1.0, 12.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "completion_tokens_details": {"content_tokens": 30, "reasoning_tokens": 70},
+            },
+            content_events=50,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=10.0,
+            answer_events=30,
+            reasoning_events=20,
+        )
+        self.assertFalse(paced["coalesced"])
+        self.assertAlmostEqual(paced["decode"], 29 / 2.0)
+        whole = bench.measure_sample(
+            0.0, 1.0, 1.2, "abcd" * 4,
+            {"completion_tokens": 12, "prompt_tokens": 4},
+            content_events=1,
+        )
+        self.assertTrue(whole["coalesced"])
+        self.assertIsNone(whole["decode"])
+        state = State()
+        state.measured = [good_spec(
+            content="The answer is forty two exactly here.",
+            reasoning="still thinking about the lighthouse",
+            reasoning_events=4,
+            content_events=1,
+            completion_tokens=100,
+            gap_s=0.3,
+            finish_reason="stop",
+            usage_details={"content_tokens": 30, "reasoning_tokens": 70},
+        )]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 1, row)
+        streamed = row["c1_samples"][0]
+        self.assertEqual(streamed["answer_events"], 1)
+        self.assertGreater(streamed["reasoning_events"], 1)
+        self.assertGreater(streamed["content_events"], 1)
+        self.assertTrue(streamed["coalesced"])
+        self.assertIn("COALESCED", streamed["flags"])
+        self.assertIsNone(streamed["decode"])
+        self.assertEqual(row["c1_all"], [])
+
+    def test_bogus_reasoning_split_is_mixed(self):
+        zero = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {"completion_tokens": 400, "prompt_tokens": 4, "reasoning_tokens": 0},
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertTrue(zero["mixed_decode"])
+        self.assertIsNone(zero["decode"])
+        self.assertEqual(zero["decode_numerator"], "mixed")
+        flags, accepted = bench.assess_sample(zero, bench.DEFAULT_MAX_TPS)
+        self.assertIn("MIXED_DECODE", flags)
+        self.assertIsNone(accepted)
+        equal = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "content_tokens": 100,
+                "reasoning_tokens": 70,
+            },
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertTrue(equal["mixed_decode"])
+        self.assertIsNone(equal["decode"])
+        over = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "completion_tokens_details": {"content_tokens": 80, "reasoning_tokens": 70},
+            },
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertTrue(over["mixed_decode"])
+        agreed = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "content_tokens": 30,
+                "reasoning_tokens": 70,
+            },
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertFalse(agreed["mixed_decode"])
+        self.assertEqual(agreed["decode_numerator"], "content")
+        self.assertAlmostEqual(agreed["decode"], 29 / 2.0)
+
+    def test_truncated_think_doc_matches_the_median_rule(self):
+        path = os.path.join(ROOT, "skills", "inference-optimisation", "references", "gotchas.md")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("does not by itself drop the sample", text)
+        self.assertIn("dropped from the median", text)
+        self.assertIn("a run is not ok while any c1 rep carries either flag", text)
 
     def test_qwen_examples_record_the_effective_sampler(self):
         examples = os.path.join(ROOT, "skills", "inference-optimisation", "examples")

@@ -73,7 +73,7 @@ uname_log=$tmp/uname.log
 : >"$uname_log"
 
 # Fixture pids must not be this shell or its parent: mem.sh skips those.
-for collided in 4242 7 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 77961 20 10 11; do
+for collided in 4242 7 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 77961 20 10 11; do
   if [ "$collided" = "$$" ] || [ "$collided" = "$PPID" ]; then
     echo "fixture pid $collided collided with the test shell" >&2
     exit 1
@@ -299,6 +299,10 @@ cat >"$tmp/ps-match" << 'EOF'
    112 3300 /Users/x/Python.framework/Versions/3.12/bin/Python -m mlx_vlm.server
    113 4000 tail -f /tmp/mlx_vlm.log
    114 4100 uv run python -c import mlx_vlm
+   115 4200 uv run --with mlx_vlm python -c print(1)
+   116 4300 uvx mlx_vlm.server --port 8080
+   117 4400 uvx --from mlx_vlm mlx_vlm.server
+   118 4500 uvx --from mlx_vlm python -c print
 EOF
 printf '%s\n' '77961 19417952 omlx-server   ' >"$tmp/ps-live"
 
@@ -324,10 +328,10 @@ RSS_4242=$((19398656 * 1024))
 RSS_LIVE=$((19417952 * 1024))
 RSS_OMLX=$((32768 * 1024))
 RSS_MLX_LM=$((8000 * 1024))
-RSS_MLX_VLM=$(((7000 + 3000 + 3100 + 3200 + 3300) * 1024))
+RSS_MLX_VLM=$(((7000 + 3000 + 3100 + 3200 + 3300 + 4300 + 4400) * 1024))
 RSS_VLLM=$((9000 * 1024))
 RSS_WIN=$((512 * 1024))
-RSS_INFER=$(((19398656 + 32768 + 8000 + 9000 + 7000 + 3000 + 3100 + 3200 + 3300) * 1024))
+RSS_INFER=$(((19398656 + 32768 + 8000 + 9000 + 7000 + 3000 + 3100 + 3200 + 3300 + 4300 + 4400) * 1024))
 RSS_TWO=$(((19398656 + 512) * 1024))
 PAGEOUTS_LIVE=$((5327 * 16384))
 SWAPOUTS_LIVE=$((16 * 16384))
@@ -577,11 +581,13 @@ assert_eq "basename omlx is omlx serve only" "$RSS_OMLX" "$cap_out"
 darwin mlx_lm
 assert_eq "python -m mlx_lm.server counts" "$RSS_MLX_LM" "$cap_out"
 darwin mlx_vlm
-assert_eq "mlx_vlm matches server, generate, uv, and Python -m" "$RSS_MLX_VLM" "$cap_out"
+assert_eq "mlx_vlm matches server, generate, uv, uvx, and Python -m" "$RSS_MLX_VLM" "$cap_out"
 assert_not_in "mlx_vlm does not include mlx_vlm_extra" "$((2222 * 1024))" "$cap_out"
 assert_not_in "mlx_vlm does not include python -c" "$((1111 * 1024))" "$cap_out"
 assert_not_in "mlx_vlm does not include a log path" "$((4000 * 1024))" "$cap_out"
 assert_not_in "uv python -c is not mlx_vlm" "$((4100 * 1024))" "$cap_out"
+assert_not_in "uv --with mlx_vlm python -c is not the server" "$((4200 * 1024))" "$cap_out"
+assert_not_in "uvx --from mlx_vlm python -c is not the server" "$((4500 * 1024))" "$cap_out"
 darwin mlx_lm
 assert_eq "mlx_lm does not match mlx_vlm.server" "$RSS_MLX_LM" "$cap_out"
 darwin python
@@ -785,6 +791,12 @@ assert_eq "comma decimal swap" "13107200" "$(kv "$cap_out" swap_used_bytes)"
 unset SWAP_VALUE
 SWAP_VALUE='total = 8192.00M  used = 1,234.56M  free = 6957.44M' darwin --report 4242
 assert_eq "thousands comma swap" "1294529987" "$(kv "$cap_out" swap_used_bytes)"
+unset SWAP_VALUE
+SWAP_VALUE='total = 8192,00M  used = 1.234,56M  free = 6957,44M' darwin --report 4242
+assert_eq "european dot-before-comma swap" "1294529987" "$(kv "$cap_out" swap_used_bytes)"
+unset SWAP_VALUE
+SWAP_VALUE='total = 8192.00M  used = 1.234,50M  free = 6957.50M' darwin --report 4242
+assert_eq "european half-megabyte swap" "1294467072" "$(kv "$cap_out" swap_used_bytes)"
 unset SWAP_VALUE
 
 # Darwin --pid must not read a Linux DRM tree.
