@@ -16,7 +16,7 @@ B_target = dense_weight_bytes                    # attention / linear-attention,
 
 Use the checkpoint's tensor sizes, which already include quantization. Don't use parameter count × bits.
 
-The arithmetic below is [fork PR #1](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/1) (`ceiling.py`, `5ea6665`). This documentation commit does not change `scripts/ceiling.py`. Until that pull request is on `main`, the copy in this tree is still upstream `fda968e`, which prints the old c4 numbers quoted below.
+The arithmetic below is `ceiling.py` on `main` ([the-dixie-flatline/inference-optimisation-skill#1](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/1), harness `5ea66653dc46dd8e0bfa8654b0d234dec8c2b051`, merge `672095f4b497b601e631c576556a6f306a6665e4`). Upstream `fda968e` printed the old c4 numbers quoted below. This tree prints the corrected table.
 
 Looped (recurrent-depth) models read some of those weight bytes more than once per token. `layer_visit_multiplier` defaults to 1.0 when the key is omitted. JSON null is an error. Set it from the model config:
 
@@ -49,9 +49,9 @@ aggregate    = measured_bandwidth × accepted_length × N / step_bytes
 
 `max_decode_rows`, when set, clamps that concurrency to `drafts = 0` and `accepted_length = 1` once N reaches the cap, and the report says so. A row that is already no-draft is left alone.
 
-The aggregate grows almost linearly with N until the expert union and per-stream KV dominate. Two separate bugs in the original script each move this number the wrong way, and they partly cancel: a trailing `× N` on a rate that is already the aggregate, and draft weights multiplied by N. Fork PR #1 applies both corrections, plus the visit, routing, KV, and recurrent knobs above ([sybil-solutions/inference-optimisation-skill#1](https://github.com/sybil-solutions/inference-optimisation-skill/issues/1) and [sybil-solutions/inference-optimisation-skill#30](https://github.com/sybil-solutions/inference-optimisation-skill/issues/30); the step formula started in [sybil-solutions/inference-optimisation-skill#4](https://github.com/sybil-solutions/inference-optimisation-skill/pull/4)).
+The aggregate grows almost linearly with N until the expert union and per-stream KV dominate. Two separate bugs in the original script each move this number the wrong way, and they partly cancel: a trailing `× N` on a rate that is already the aggregate, and draft weights multiplied by N. `ceiling.py` applies both corrections, plus the visit, routing, KV, and recurrent knobs above ([sybil-solutions/inference-optimisation-skill#1](https://github.com/sybil-solutions/inference-optimisation-skill/issues/1) and [sybil-solutions/inference-optimisation-skill#30](https://github.com/sybil-solutions/inference-optimisation-skill/issues/30); the step formula started in [sybil-solutions/inference-optimisation-skill#4](https://github.com/sybil-solutions/inference-optimisation-skill/pull/4)).
 
-Running fork PR #1 on `examples/ceiling-ornith-b390.json` prints:
+Running `ceiling.py` on `examples/ceiling-ornith-b390.json` prints:
 
 ```
 Decode ceiling, concurrency 1 (aggregate tok/s):
@@ -75,7 +75,7 @@ Prefill ceiling (tok/s, practical):
 KV: 2.68 GB per 256K-token stream
 ```
 
-The upstream script on this branch prints 567, 607, and 648 for the three c4 cells at 4K. c1 at 4K is 68 / 88 / 102 in fork PR #1. The 83 tok/s figure in the worked example below is a hand calculation at accept 1.85. It is not the JSON row: that row's accept is 1.74, and the script prints 88. The hand row "2 drafts, a ≈ 2.5, ~103 tok/s" is the same c1 4K cell the script prints as 102.
+Upstream `fda968e` printed 567, 607, and 648 for the three c4 cells at 4K. This tree prints 142, 159, and 174. c1 at 4K is 68 / 88 / 102. The 83 tok/s figure in the worked example below is a hand calculation at accept 1.85. It is not the JSON row: that row's accept is 1.74, and the script prints 88. The hand row "2 drafts, a ≈ 2.5, ~103 tok/s" is the same c1 4K cell the script prints as 102.
 
 Rows of one conversation share most of their experts, so with many drafts the independent-union formula can sit below what you measure. When it does, set `routing` to `"shared"` or report the no-draft row as the bound.
 
@@ -93,7 +93,7 @@ prefill_ceiling(L) = mfu × measured_peak_flops / (linear + attn + extra)
 
 Spec-sheet FP4/FP8 peaks often assume 2:4 structured sparsity. Dense prompt-processing GEMMs then see about half. Use a measured dense GEMM at that precision, or the dense figure. On the same RTX PRO 6000 as the loop example above, the sparse peak plus the physical (not looped) active-parameter count put the 32K prefill ceiling at 99K tok/s; the corrected figure was about 34K, against 16.4K measured. Apple Silicon ceilings still come from a measured GEMM on that Mac. A sparse NVIDIA peak does not transfer. ([sybil-solutions/inference-optimisation-skill#22](https://github.com/sybil-solutions/inference-optimisation-skill/pull/22))
 
-Engines cap the rows in one decode step. If the cap is R rows and there are N streams, each stream gets about R/N rows, so drafting stops when N reaches R. Set `max_decode_rows` to that cap: once N reaches it, fork PR #1 clamps the row to `drafts = 0` and `accepted_length = 1`. Check the server log for tokens kept per step versus concurrency (the Basalt engine on that RTX PRO 6000 box compiled `kDecodeRows = 8`, and at 8 streams every request kept exactly 1.0 token per step). The same check belongs in an OMLX or llama.cpp log.
+Engines cap the rows in one decode step. If the cap is R rows and there are N streams, each stream gets about R/N rows, so drafting stops when N reaches R. Set `max_decode_rows` to that cap: once N reaches it, `ceiling.py` clamps the row to `drafts = 0` and `accepted_length = 1`. Check the server log for tokens kept per step versus concurrency (the Basalt engine on that RTX PRO 6000 box compiled `kDecodeRows = 8`, and at 8 streams every request kept exactly 1.0 token per step). The same check belongs in an OMLX or llama.cpp log.
 
 A wall-clock step that matches `step_bytes / bandwidth` does not by itself prove the kernel is bandwidth-bound. On an RTX 3090, 16.7 ms/token matched 13.6 GB ÷ 845 GB/s to about 4%, while memory utilisation read 30% at 92% GPU and 232 W, against 306 W for prefill. Prefer DRAM byte counters over a matching quotient. ([sybil-solutions/inference-optimisation-skill#29](https://github.com/sybil-solutions/inference-optimisation-skill/pull/29))
 
@@ -135,4 +135,4 @@ The pruned draft head, about 8× fewer head bytes, was worth more than an extra 
 - **Prefill:** about 670 tok/s practical at 256K versus 628 achieved. Long-context prefill was close to its ceiling.
 - **KV cache:** FP8 KV is 10,240 B/token, so 2.7 GB per 256K stream. Four full-length streams fit in about 11 GB under a 46 GiB cap.
 
-`examples/ceiling-ornith-b390.json` is the input for the printed table above. `layer_visit_multiplier` is omitted there, so it is 1, which is right for Ornith (it is not a looped model). The c1 no-draft cell at 4K is 68 in both the upstream script and fork PR #1, which is why a c1-only check used to look right. The 83 tok/s row in the hand table uses accept 1.85. The JSON's 1-draft accept is 1.74, and fork PR #1 prints 88 for that cell.
+`examples/ceiling-ornith-b390.json` is the input for the printed table above. `layer_visit_multiplier` is omitted there, so it is 1, which is right for Ornith (it is not a looped model). The c1 no-draft cell at 4K is 68 in both upstream `fda968e` and this tree, which is why a c1-only check used to look right. The 83 tok/s row in the hand table uses accept 1.85. The JSON's 1-draft accept is 1.74, and the script prints 88 for that cell.

@@ -33,7 +33,7 @@ Detailed references, read when needed:
 - `references/levers.md`: levers by area, ordered by typical payoff, with measured evidence.
 - `references/gotchas.md`: engine- and hardware-specific traps.
 - `references/publishing.md`: qualification gates, pinning, poster and report.
-- `scripts/`: an engine-agnostic harness. It has a bench, ceiling calculator, memory watchdog, serialized queue and ledger. The behavior in this skill is [fork PR #1](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/1) (`ceiling.py`, `5ea6665`), [fork PR #2](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/2) (`bench.py`, `708e45e`), [fork PR #3](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/3) (`queue.sh`, `e158403`), and [fork PR #4](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/4) (`mem.sh`, `e4fa776`). This documentation is fork PR #5 and is meant to merge after those four. Until they are on `main`, the scripts in this tree are still upstream `fda968e`. Upstream items are `sybil-solutions/inference-optimisation-skill#N`.
+- `scripts/`: an engine-agnostic harness. It has a bench, ceiling calculator, memory watchdog, serialized queue and ledger. That behavior landed on `main` (`b82a0f0a7d88c799b11308d26706270b6b622d12`). `queue.sh` also re-reads an empty `ps` line, and on Linux reads `/proc/<pid>/cmdline` when `ps` prints nothing, before it treats the holder as dead. The harness pull requests are [the-dixie-flatline/inference-optimisation-skill#1](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/1) (`ceiling.py`), [the-dixie-flatline/inference-optimisation-skill#2](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/2) (`bench.py`), [the-dixie-flatline/inference-optimisation-skill#3](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/3) (`queue.sh`), [the-dixie-flatline/inference-optimisation-skill#4](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/4) (`mem.sh`), and [the-dixie-flatline/inference-optimisation-skill#5](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/5) (these docs). Upstream items are `sybil-solutions/inference-optimisation-skill#N`.
 
 ## 0. Before touching anything
 
@@ -90,7 +90,7 @@ Report progress as a percentage of the practical ceiling. If the user's target i
    - Repeat any single surprising win.
 3. **Keep the environment fixed.** Stay on AC power, on a fixed performance profile, with no other GPU jobs.
    - Other residents still count. A VM or container runtime with a memory reservation is part of the host even when it serves no model. Put it in the inventory, and measure the A/A floor with it running.
-   - Make the harness refuse to run on battery (`require_ac`) and past the memory cap.
+   - Make the harness refuse to run on battery (`require_ac`) and flag a run whose probe passes the memory cap.
    - Record the state at the end of each run, and void the run if it changed.
    - Restore any profile you changed when you finish, and tell the user.
 4. **Run one GPU job at a time.** Serialize them with `scripts/queue.sh`.
@@ -99,7 +99,9 @@ Report progress as a percentage of the practical ceiling. If the user's target i
    - Each argument writes `runs-<name>-<utc>-<pid>-<pos>.log`. `queue.sh base cand base` keeps both controls. The queue exits non-zero if any arm fails.
    - Never use `pkill -f`/`pgrep -f` patterns that can match your own shell. On interrupt the queue sends `kill -TERM` to the bench process group.
    - Detach long queues with `nohup bash scripts/queue.sh … > queue.log 2>&1 < /dev/null & disown`. Stock macOS has no `setsid`, and `queue.sh` does not call it.
-5. **Enforce the memory cap with a watchdog** that kills the run.
+5. **Enforce the memory cap with a watchdog.** When `memory.probe` is set, `bench.py` reads the probe's stdout as a byte count. Above `memory.cap_gib` it logs `MEMORY CAP EXCEEDED`, adds `MEM_CAP`, sets `ok` false, and exits non-zero. It runs the config's `stop` command only when that key is present. It does not signal a server the config does not name.
+   - `examples/config-existing-server.json` is an already-running external oMLX server: `memory.probe` is `mem.sh omlx-server auto`, `cap_gib` is set, and there is no `stop`. A `cap_gib` breach flags the run (`MEM_CAP`) and does not stop the server.
+   - Add `stop` only when the harness should manage that server. Use an argv list that aborts, drains, then stops with a timeout, as in `examples/config-sglang-docker.json`. The same `stop` runs on a cap breach and before the next `launch`. Leave `stop` out when the server was already running and you did not start it.
    - On unified memory, GPU allocations do not show in cgroup counters or MemAvailable.
    - On Linux, measure driver residency (`drm-resident-*` in `/proc/<pid>/fdinfo`, in the B/KiB/MiB unit the kernel printed, or `nvidia-smi`) plus process anonymous memory.
    - On Darwin, point a per-process cap at `mem.sh omlx-server auto` or `mem.sh inference auto`. `auto` is per-process RSS and does not add Metal. `metal` is system-wide `"In use system memory"`. `unified` is `max(RSS, system Metal)`. Both of those include WindowServer and every other Metal client. Never add RSS and Metal. The ledger stores `mem_peak_gib` from the probe's stdout integer. `iogpu.wired_limit_mb`, current `vm.swapusage`, and since-boot `vm_stat` counters come from `mem.sh --report` (or the stderr summary). They are not ledger fields. See `references/gotchas.md`.

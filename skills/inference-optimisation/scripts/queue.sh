@@ -32,8 +32,10 @@ lock_owner_is_us() {
 }
 
 # Live only when ps shows this pid is still queue.sh and it is not us.
-# kill -0 cannot tell "no such process" from "not permitted", and a recycled
-# pid of an unrelated process must not wedge the queue.
+# An empty ps line is retried, and on Linux /proc/<pid>/cmdline is read
+# before the pid is treated as gone. kill -0 cannot tell "no such process"
+# from "not permitted", and a recycled pid of an unrelated process must not
+# wedge the queue.
 pid_is_stale() {
   local holder cmd
   holder=$1
@@ -51,6 +53,27 @@ pid_is_stale() {
       return 1
       ;;
   esac
+  # A transient empty ps answer is not proof the pid is gone. Retry once,
+  # and on Linux read /proc when ps printed nothing.
+  if [ -z "$cmd" ]; then
+    cmd=$(COLUMNS=512 ps -p "$holder" -o command= 2>/dev/null || true)
+    case "$cmd" in
+      *queue.sh*)
+        return 1
+        ;;
+    esac
+    if [ -z "$cmd" ] && [ -r "/proc/$holder/cmdline" ]; then
+      cmd=$(tr '\0' ' ' < "/proc/$holder/cmdline" 2>/dev/null || true)
+      case "$cmd" in
+        *queue.sh*)
+          return 1
+          ;;
+      esac
+      if [ -z "$cmd" ]; then
+        return 1
+      fi
+    fi
+  fi
   return 0
 }
 
@@ -115,7 +138,9 @@ release_mkdir_lock() {
 }
 
 # Publish our pid only if the file does not already exist (noclobber), then
-# confirm the directory still names us.
+# confirm the directory still names us. The pid file can be empty for the
+# moment between open and write; waiters treat an empty pid as unpublished
+# and do not steal the directory in that window.
 hold_mkdir_lock() {
   local owner
   set -o noclobber
@@ -133,7 +158,7 @@ hold_mkdir_lock() {
 }
 
 acquire_mkdir_lock() {
-  local lock_parent holder child stale_dir claim_warned
+  local lock_parent holder child stale_dir claim_warned spins
   case "$LOCK_DIR" in
     */*) lock_parent=${LOCK_DIR%/*} ;;
     *) lock_parent="." ;;
@@ -163,6 +188,24 @@ acquire_mkdir_lock() {
     holder=""
     if [ -f "$LOCK_DIR/pid" ]; then
       IFS= read -r holder < "$LOCK_DIR/pid" || true
+    fi
+    if [ -z "$holder" ] && [ -d "$LOCK_DIR" ]; then
+      # The creator publishes pid just after mkdir. Stealing in that gap
+      # moves a lock that process is about to own, and both then run a bench.
+      spins=0
+      while [ "$spins" -lt 30 ]; do
+        if [ ! -d "$LOCK_DIR" ]; then
+          break
+        fi
+        if [ -f "$LOCK_DIR/pid" ]; then
+          IFS= read -r holder < "$LOCK_DIR/pid" || true
+          if [ -n "$holder" ]; then
+            break
+          fi
+        fi
+        spins=$((spins + 1))
+        sleep 0.01
+      done
     fi
     if ! pid_is_stale "$holder"; then
       if [ "$WAIT_ANNOUNCED" != "$holder" ]; then
