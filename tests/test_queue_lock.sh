@@ -851,6 +851,142 @@ if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
   fail=1
 fi
 
+say "24. a pre-existing reclaim.stale directory is not nested and does not wedge"
+rm -f "$TMP/ps.mode" "$TMP/ps.count"
+fn=$(sed -n '/^rename_exclusive() {/,/^}/p' "$Q")
+if [ -z "$fn" ]; then
+  say "FAIL: could not read rename_exclusive"
+  fail=1
+else
+  mkdir -p "$TMP/ren-src" "$TMP/ren-empty" "$TMP/ren-full"
+  printf 'keep\n' > "$TMP/ren-src/KEEP"
+  printf 'precious\n' > "$TMP/ren-full/precious"
+  if bash -c "$fn"'
+rename_exclusive "$1" "$2"' bash "$TMP/ren-src" "$TMP/ren-empty"; then
+    say "FAIL: rename replaced an empty directory"
+    fail=1
+  fi
+  if [ ! -d "$TMP/ren-empty" ] || [ -e "$TMP/ren-empty/KEEP" ] || [ -n "$(ls -A "$TMP/ren-empty" 2>/dev/null)" ]; then
+    say "FAIL: empty destination was not left untouched"
+    fail=1
+  fi
+  if [ ! -f "$TMP/ren-src/KEEP" ]; then
+    say "FAIL: source was moved onto the empty directory"
+    fail=1
+  fi
+  if bash -c "$fn"'
+rename_exclusive "$1" "$2"' bash "$TMP/ren-src" "$TMP/ren-full"; then
+    say "FAIL: rename nested into a non-empty directory"
+    fail=1
+  fi
+  if [ ! -f "$TMP/ren-full/precious" ] || [ -d "$TMP/ren-full/ren-src" ] || [ -e "$TMP/ren-full/KEEP" ]; then
+    say "FAIL: non-empty destination was nested or replaced"
+    fail=1
+  fi
+  if ! bash -c "$fn"'
+rename_exclusive "$1" "$2"' bash "$TMP/ren-src" "$TMP/ren-new"; then
+    say "FAIL: rename onto a missing destination failed"
+    fail=1
+  fi
+  if [ ! -f "$TMP/ren-new/KEEP" ] || [ -d "$TMP/ren-src" ]; then
+    say "FAIL: rename onto a missing destination did not move the directory"
+    fail=1
+  fi
+fi
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim" "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*
+mkdir -p "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim"
+printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
+printf '%s\n' 99999998 > "$QUEUE_LOCK.d.reclaim/pid"
+printf 'stuck\n' > "$QUEUE_LOCK.d.reclaim/KEEP"
+: > "$TRACE"
+start_queue_sleeper
+REAL_PY=$(command -v python3)
+rm -f "$BIN/python3" "$TMP/planted.once" "$TMP/planted-path"
+cat > "$BIN/python3" << EOF
+#!/bin/sh
+real='$REAL_PY'
+sleeper='$sleeper_pid'
+flag='$TMP/planted.once'
+pathf='$TMP/planted-path'
+if [ "\$1" = "-c" ]; then
+  case "\$2" in
+    *queue-rename-exclusive*)
+      if [ ! -f "\$flag" ]; then
+        printf x > "\$flag"
+        mkdir -p "\$4"
+        printf '%s\n' "\$sleeper" > "\$4/pid"
+        printf 'precious\n' > "\$4/precious"
+        printf '%s\n' "\$4" > "\$pathf"
+      fi
+      ;;
+  esac
+fi
+exec "\$real" "\$@"
+EOF
+chmod +x "$BIN/python3"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-nest.log" 2>&1) &
+nest_q=$!
+bg_add "$nest_q"
+if ! deadline_wait 15 "$nest_q"; then
+  say "FAIL: pre-existing reclaim.stale directory wedged the queue"
+  fail=1
+  kill "$nest_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-nest.log" || { say "FAIL: stale-directory recovery did not pass"; fail=1; }
+if ! kill -0 "$sleeper_pid" 2>/dev/null; then
+  say "FAIL: recovery required the leftover pid to exit"
+  fail=1
+fi
+planted=""
+if [ -f "$TMP/planted-path" ]; then
+  IFS= read -r planted < "$TMP/planted-path" || planted=""
+fi
+case "$planted" in
+  "$QUEUE_LOCK.d.reclaim.stale."[0-9]*.[0-9]*) ;;
+  *)
+    say "FAIL: collision was not the reclaim.stale.<pid>.<attempt> name ($planted)"
+    fail=1
+    ;;
+esac
+if [ -n "$planted" ]; then
+  if [ ! -f "$planted/precious" ] || [ ! -f "$planted/pid" ]; then
+    say "FAIL: leftover reclaim.stale directory was replaced"
+    fail=1
+  fi
+  if [ -d "$planted/$(basename "$QUEUE_LOCK.d.reclaim")" ] || [ -e "$planted/KEEP" ]; then
+    say "FAIL: reclaim directory was nested inside the leftover"
+    fail=1
+  fi
+  if find "$planted" -mindepth 1 -type d | grep -q .; then
+    say "FAIL: leftover reclaim.stale directory gained a nested directory"
+    fail=1
+  fi
+fi
+if grep -q "waiting for reclaim held by pid $sleeper_pid" "$TMP/q-nest.log"; then
+  say "FAIL: leftover pid was treated as the reclaim holder"
+  fail=1
+fi
+lock_free || { say "FAIL: stale-directory recovery left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: stale-directory recovery left the reclaim directory"
+  fail=1
+fi
+for stale_left in "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*; do
+  [ -e "$stale_left" ] || continue
+  if [ "$stale_left" != "$planted" ]; then
+    say "FAIL: scratch directory left behind ($stale_left)"
+    fail=1
+  fi
+done
+if ls "$QUEUE_LOCK".stale-notes.* >/dev/null 2>&1; then
+  say "FAIL: exit left the scratch-directory list behind"
+  fail=1
+fi
+rm -f "$BIN/python3"
+ln -s "$REAL_PY" "$BIN/python3"
+kill "$sleeper_pid" 2>/dev/null || true
+wait "$sleeper_pid" 2>/dev/null || true
+
 if [ "$fail" -eq 0 ]; then
   say "ALL LOCK TESTS PASSED"
 else
