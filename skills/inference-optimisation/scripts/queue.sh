@@ -10,17 +10,21 @@
 # Bash 3.2 (macOS /bin/bash 3.2.57): no associative arrays, mapfile, or readarray.
 # Locking always uses an atomic mkdir directory. When flock(1) is on PATH the
 # same caller also holds flock on the lock file, so a flock caller and a
-# mkdir-only caller exclude each other. A dead holder's directory is claimed
-# with rename, never deleted in place. The queue never runs without a lock.
+# mkdir-only caller exclude each other. A dead holder's directory is renamed
+# aside, never deleted in place, and only while this process holds the
+# sibling reclaim directory. The pid is published by rename so a waiter never
+# sees an empty pid file. The queue never runs without a lock.
 # Upstream: sybil-solutions/inference-optimisation-skill#5, #4, #28, and issue #1.
 set -euo pipefail
 
 LOCK=${QUEUE_LOCK:-/tmp/inference-hillclimb.lock}
 LOCK_DIR="${LOCK}.d"
+RECLAIM_DIR="${LOCK_DIR}.reclaim"
 BENCH=${BENCH:-$(dirname "$0")/bench.py}
 LOCK_KIND=""
 CHILD=""
 WAIT_ANNOUNCED=""
+RECLAIM_HELD=""
 
 lock_owner_is_us() {
   local owner
@@ -146,28 +150,148 @@ release_mkdir_lock() {
   LOCK_KIND=""
 }
 
-# Publish our pid only if the file does not already exist (noclobber), then
-# confirm the directory still names us. The pid file can be empty for the
-# moment between open and write; waiters treat an empty pid as unpublished
-# and do not steal the directory in that window.
-hold_mkdir_lock() {
+read_holder() {
   local owner
-  set -o noclobber
-  if echo $$ > "$LOCK_DIR/pid"; then
-    set +o noclobber
-    owner=""
-    IFS= read -r owner < "$LOCK_DIR/pid" || true
-    if [ "$owner" = "$$" ]; then
+  owner=""
+  if [ -f "$1" ]; then
+    IFS= read -r owner < "$1" || true
+  fi
+  printf '%s\n' "$owner"
+}
+
+# Publish pid by rename. Readers see no pid file, or a file that already
+# contains the pid. They never see the empty file noclobber leaves between
+# open and write.
+publish_pid_file() {
+  local dir tmp owner
+  dir=$1
+  tmp="$dir/pid.$$"
+  if ! echo $$ > "$tmp"; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  if ! mv "$tmp" "$dir/pid" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  owner=""
+  IFS= read -r owner < "$dir/pid" || true
+  [ "$owner" = "$$" ]
+}
+
+reclaim_owner_is_us() {
+  local owner
+  owner=$(read_holder "$RECLAIM_DIR/pid")
+  [ "$owner" = "$$" ]
+}
+
+release_reclaim() {
+  if reclaim_owner_is_us; then
+    rm -rf "$RECLAIM_DIR" || true
+  fi
+  RECLAIM_HELD=""
+}
+
+# mkdir the reclaim directory and publish our pid into it. A dead reclaimer
+# (SIGKILL after mkdir) leaves a pid that is not a live queue.sh; that
+# directory is renamed aside only after a second read still says stale.
+acquire_reclaim() {
+  local holder spins stale_reclaim
+  while :; do
+    if mkdir "$RECLAIM_DIR" 2>/dev/null; then
+      if publish_pid_file "$RECLAIM_DIR" && reclaim_owner_is_us; then
+        RECLAIM_HELD=1
+        return 0
+      fi
+      # Same rule as the lock directory: a failed publish must not rm a
+      # directory that may already belong to another reclaimer.
+      sleep 0.2
+      continue
+    fi
+    if [ ! -d "$RECLAIM_DIR" ]; then
+      continue
+    fi
+    holder=$(read_holder "$RECLAIM_DIR/pid")
+    if [ -z "$holder" ]; then
+      spins=0
+      while [ "$spins" -lt 30 ]; do
+        if [ ! -d "$RECLAIM_DIR" ]; then
+          break
+        fi
+        holder=$(read_holder "$RECLAIM_DIR/pid")
+        if [ -n "$holder" ]; then
+          break
+        fi
+        spins=$((spins + 1))
+        sleep 0.01
+      done
+    fi
+    if [ "$holder" = "$$" ] && reclaim_owner_is_us; then
+      RECLAIM_HELD=1
       return 0
     fi
-  else
-    set +o noclobber
+    if [ -n "$holder" ] && ! pid_is_stale "$holder"; then
+      if [ "$WAIT_ANNOUNCED" != "reclaim:$holder" ]; then
+        echo "queue.sh: waiting for reclaim held by pid $holder" >&2
+        WAIT_ANNOUNCED="reclaim:$holder"
+      fi
+      sleep 0.2
+      continue
+    fi
+    stale_reclaim="$RECLAIM_DIR.stale.$$"
+    if ! mv "$RECLAIM_DIR" "$stale_reclaim" 2>/dev/null; then
+      sleep 0.2
+      continue
+    fi
+    holder=$(read_holder "$stale_reclaim/pid")
+    if [ -z "$holder" ]; then
+      spins=0
+      while [ "$spins" -lt 30 ]; do
+        holder=$(read_holder "$stale_reclaim/pid")
+        if [ -n "$holder" ]; then
+          break
+        fi
+        spins=$((spins + 1))
+        sleep 0.01
+      done
+    fi
+    if [ -n "$holder" ] && ! pid_is_stale "$holder"; then
+      if [ ! -e "$RECLAIM_DIR" ]; then
+        mv "$stale_reclaim" "$RECLAIM_DIR" 2>/dev/null || true
+      fi
+      sleep 0.2
+      continue
+    fi
+    rm -rf "$stale_reclaim" || true
+  done
+}
+
+# Wait until a missing pid is published or the grace expires. Echoes the holder.
+wait_for_pid() {
+  local dir holder spins
+  dir=$1
+  holder=$(read_holder "$dir/pid")
+  if [ -n "$holder" ] || [ ! -d "$dir" ]; then
+    printf '%s\n' "$holder"
+    return 0
   fi
-  return 1
+  spins=0
+  while [ "$spins" -lt 30 ]; do
+    if [ ! -d "$dir" ]; then
+      break
+    fi
+    holder=$(read_holder "$dir/pid")
+    if [ -n "$holder" ]; then
+      break
+    fi
+    spins=$((spins + 1))
+    sleep 0.01
+  done
+  printf '%s\n' "$holder"
 }
 
 acquire_mkdir_lock() {
-  local lock_parent holder child stale_dir claim_warned spins
+  local lock_parent holder child stale_dir
   case "$LOCK_DIR" in
     */*) lock_parent=${LOCK_DIR%/*} ;;
     *) lock_parent="." ;;
@@ -176,15 +300,17 @@ acquire_mkdir_lock() {
     echo "queue.sh: cannot create lock directory $LOCK_DIR (missing $lock_parent)" >&2
     exit 1
   fi
-  claim_warned=0
   while :; do
     if mkdir "$LOCK_DIR" 2>/dev/null; then
-      if hold_mkdir_lock; then
+      if publish_pid_file "$LOCK_DIR" && lock_owner_is_us; then
         LOCK_KIND=mkdir
         WAIT_ANNOUNCED=""
         return 0
       fi
-      sleep 1
+      # Publish failed or the directory no longer names us. Leave it for the
+      # reclaim path. Deleting it here can remove a directory someone else
+      # just created.
+      sleep 0.2
       continue
     fi
     if [ ! -d "$LOCK_DIR" ]; then
@@ -194,29 +320,8 @@ acquire_mkdir_lock() {
       fi
       continue
     fi
-    holder=""
-    if [ -f "$LOCK_DIR/pid" ]; then
-      IFS= read -r holder < "$LOCK_DIR/pid" || true
-    fi
-    if [ -z "$holder" ] && [ -d "$LOCK_DIR" ]; then
-      # The creator publishes pid just after mkdir. Stealing in that gap
-      # moves a lock that process is about to own, and both then run a bench.
-      spins=0
-      while [ "$spins" -lt 30 ]; do
-        if [ ! -d "$LOCK_DIR" ]; then
-          break
-        fi
-        if [ -f "$LOCK_DIR/pid" ]; then
-          IFS= read -r holder < "$LOCK_DIR/pid" || true
-          if [ -n "$holder" ]; then
-            break
-          fi
-        fi
-        spins=$((spins + 1))
-        sleep 0.01
-      done
-    fi
-    if ! pid_is_stale "$holder"; then
+    holder=$(wait_for_pid "$LOCK_DIR")
+    if [ -n "$holder" ] && ! pid_is_stale "$holder"; then
       if [ "$WAIT_ANNOUNCED" != "$holder" ]; then
         echo "queue.sh: waiting for lock held by pid $holder" >&2
         WAIT_ANNOUNCED=$holder
@@ -224,44 +329,61 @@ acquire_mkdir_lock() {
       sleep 1
       continue
     fi
-    # Suspected stale. Rename is atomic: one waiter gets the old directory,
-    # and a new mkdir of LOCK_DIR cannot be deleted by that waiter.
+    # Suspected stale. Only the reclaim holder may rename LOCK_DIR, and it
+    # re-reads the pid after mkdir of the reclaim directory succeeds.
+    acquire_reclaim
+    if ! reclaim_owner_is_us; then
+      release_reclaim
+      sleep 0.2
+      continue
+    fi
+    holder=$(wait_for_pid "$LOCK_DIR")
+    if [ ! -d "$LOCK_DIR" ]; then
+      if mkdir "$LOCK_DIR" 2>/dev/null && publish_pid_file "$LOCK_DIR" && lock_owner_is_us; then
+        LOCK_KIND=mkdir
+        release_reclaim
+        WAIT_ANNOUNCED=""
+        return 0
+      fi
+      release_reclaim
+      sleep 0.2
+      continue
+    fi
+    if [ -n "$holder" ] && ! pid_is_stale "$holder"; then
+      release_reclaim
+      continue
+    fi
+    if ! reclaim_owner_is_us; then
+      release_reclaim
+      sleep 0.2
+      continue
+    fi
     stale_dir="$LOCK_DIR.stale.$$"
     if ! mv "$LOCK_DIR" "$stale_dir" 2>/dev/null; then
-      if [ "$claim_warned" -eq 0 ]; then
-        echo "queue.sh: cannot claim stale lock $LOCK_DIR" >&2
-        claim_warned=1
-      fi
-      sleep 1
+      release_reclaim
+      sleep 0.2
       continue
     fi
-    claim_warned=0
-    holder=""
-    if [ -f "$stale_dir/pid" ]; then
-      IFS= read -r holder < "$stale_dir/pid" || true
-    fi
-    if pid_is_stale "$holder"; then
-      child=""
-      if [ -f "$stale_dir/child_pid" ]; then
-        IFS= read -r child < "$stale_dir/child_pid" || true
+    holder=$(wait_for_pid "$stale_dir")
+    if [ -n "$holder" ] && ! pid_is_stale "$holder"; then
+      if [ ! -e "$LOCK_DIR" ]; then
+        mv "$stale_dir" "$LOCK_DIR" 2>/dev/null || true
       fi
-      terminate_recorded_child "$child"
-      if ! rm -rf "$stale_dir"; then
-        echo "queue.sh: cannot remove stale lock $stale_dir" >&2
-        sleep 1
-      fi
+      release_reclaim
+      sleep 0.2
       continue
     fi
-    # The pid became a live queue.sh between the check and the rename.
-    # Put the directory back when the live path is empty. Never delete it.
-    if [ ! -e "$LOCK_DIR" ]; then
-      mv "$stale_dir" "$LOCK_DIR" 2>/dev/null || true
+    child=$(read_holder "$stale_dir/child_pid")
+    terminate_recorded_child "$child"
+    rm -rf "$stale_dir" || true
+    if mkdir "$LOCK_DIR" 2>/dev/null && publish_pid_file "$LOCK_DIR" && lock_owner_is_us; then
+      LOCK_KIND=mkdir
+      release_reclaim
+      WAIT_ANNOUNCED=""
+      return 0
     fi
-    if [ -d "$stale_dir" ] && [ ! -e "$LOCK_DIR" ]; then
-      sleep 1
-      mv "$stale_dir" "$LOCK_DIR" 2>/dev/null || true
-    fi
-    sleep 1
+    release_reclaim
+    sleep 0.2
   done
 }
 
@@ -334,7 +456,7 @@ acquire_lock
 
 # EXIT releases only a directory we still own. INT/TERM/HUP kill the bench
 # group first; exit then runs the EXIT trap. Ignored signals cannot be trapped.
-trap 'release_mkdir_lock' EXIT || true
+trap 'release_mkdir_lock; release_reclaim' EXIT || true
 trap 'kill_child; exit 130' INT || true
 trap 'kill_child; exit 143' TERM || true
 trap 'kill_child; exit 129' HUP || true

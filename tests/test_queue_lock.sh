@@ -245,6 +245,10 @@ printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
 (cd "$TMP" && run_q "$BIN" one >"$TMP/q3.log" 2>&1) || { say "FAIL: stale lock wedged the queue"; fail=1; }
 grep -q "QUEUE_DONE" "$TMP/q3.log" || { say "FAIL: stale takeover did not finish"; fail=1; }
 lock_free || { say "FAIL: stale takeover left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: stale takeover left the reclaim directory"
+  fail=1
+fi
 if ls "$QUEUE_LOCK".d.stale.* >/dev/null 2>&1; then
   say "FAIL: stale takeover left a renamed lock behind"
   fail=1
@@ -281,6 +285,10 @@ while [ "$stampede_i" -lt 22 ]; do
   }
 done
 lock_free || { say "FAIL: stampede left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: stampede left the reclaim directory"
+  fail=1
+fi
 unset BENCH_SLEEP
 clear_active
 
@@ -775,6 +783,73 @@ if grep -q 'waiting for lock held by pid 515151' "$TMP/q-recycled.log"; then
 fi
 grep -q "QUEUE_DONE" "$TMP/q-recycled.log" || { say "FAIL: recycled-pid takeover did not pass"; fail=1; }
 unset QUEUE_PROC
+
+say "22. a dead reclaimer's directory is recovered"
+rm -f "$TMP/ps.mode" "$TMP/ps.count"
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim" "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*
+mkdir -p "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim"
+printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
+printf '%s\n' 99999998 > "$QUEUE_LOCK.d.reclaim/pid"
+printf 'stuck\n' > "$QUEUE_LOCK.d.reclaim/KEEP"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-dead-reclaim.log" 2>&1) &
+dead_reclaim_q=$!
+bg_add "$dead_reclaim_q"
+if ! deadline_wait 15 "$dead_reclaim_q"; then
+  say "FAIL: dead reclaim directory wedged the queue"
+  fail=1
+  kill "$dead_reclaim_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-dead-reclaim.log" || { say "FAIL: dead-reclaim recovery did not pass"; fail=1; }
+lock_free || { say "FAIL: dead-reclaim recovery left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ] || [ -f "$QUEUE_LOCK.d.reclaim/KEEP" ]; then
+  say "FAIL: dead reclaim directory was not removed"
+  fail=1
+fi
+if ls "$QUEUE_LOCK".d.reclaim.stale.* >/dev/null 2>&1; then
+  say "FAIL: dead-reclaim recovery left a renamed reclaim directory"
+  fail=1
+fi
+
+say "23. a live reclaim holder is not stolen"
+rm -f "$TMP/ps.mode" "$TMP/ps.count"
+rm -rf "$QUEUE_LOCK" "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim" "$QUEUE_LOCK".d.stale.* "$QUEUE_LOCK".d.reclaim.stale.*
+: > "$TRACE"
+start_queue_sleeper
+if ! COLUMNS=512 ps -p "$sleeper_pid" -o command= | grep -q 'queue.sh'; then
+  say "FAIL: reclaim sleeper command does not contain queue.sh"
+  fail=1
+fi
+mkdir -p "$QUEUE_LOCK.d" "$QUEUE_LOCK.d.reclaim"
+printf '%s\n' 99999999 > "$QUEUE_LOCK.d/pid"
+printf '%s\n' "$sleeper_pid" > "$QUEUE_LOCK.d.reclaim/pid"
+(cd "$TMP" && run_q "$BIN" one >"$TMP/q-live-reclaim.log" 2>&1) &
+live_reclaim_q=$!
+bg_add "$live_reclaim_q"
+if ! wait_for 30 grep -q "waiting for reclaim held by pid $sleeper_pid" "$TMP/q-live-reclaim.log"; then
+  say "FAIL: live reclaim holder was stolen"
+  fail=1
+fi
+if grep -q '^start ' "$TRACE"; then
+  say "FAIL: bench started while the reclaim holder was live"
+  fail=1
+fi
+if [ ! -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: live reclaim directory was removed"
+  fail=1
+fi
+kill "$sleeper_pid" 2>/dev/null || true
+wait "$sleeper_pid" 2>/dev/null || true
+if ! deadline_wait 15 "$live_reclaim_q"; then
+  say "FAIL: waiter did not finish after the reclaim holder exited"
+  fail=1
+  kill "$live_reclaim_q" 2>/dev/null || true
+fi
+grep -q "QUEUE_DONE" "$TMP/q-live-reclaim.log" || { say "FAIL: live-reclaim waiter did not pass"; fail=1; }
+lock_free || { say "FAIL: live-reclaim waiter left the lock behind"; fail=1; }
+if [ -d "$QUEUE_LOCK.d.reclaim" ]; then
+  say "FAIL: live-reclaim waiter left the reclaim directory"
+  fail=1
+fi
 
 if [ "$fail" -eq 0 ]; then
   say "ALL LOCK TESTS PASSED"
