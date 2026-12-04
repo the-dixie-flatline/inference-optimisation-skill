@@ -11,7 +11,7 @@ A tuned config is only useful if someone else can rebuild it and get the same re
 
 - **Pin everything:**
   - the base image by digest;
-  - the engine and kernel source by commit;
+  - the engine and kernel source by commit (on Apple Silicon, the llama.cpp build number or the OMLX version, and A/B that pin against the previous one);
   - Python packages by version (fail the build if `pip freeze` differs);
   - weights by repository revision.
 - **Build from a clean checkout of the exact recipe commit.** Keep the build log as evidence.
@@ -32,7 +32,9 @@ A tuned config is only useful if someone else can rebuild it and get the same re
 6. **Speed:** single-user decode over the first 30 s after the first token, with no output cap, counted with the server tokenizer, above a floor.
 - Also check **vision** if the model has it, plus a **concurrent full-length soak** if the recipe advertises N users at full context.
 - Gate the same config more than once if acceptance ramps up (draft methods with warm-up). Never publish a "validated" result from a single wave.
-- Record peak memory: driver residency plus anon on unified memory.
+- Record peak memory. On Linux unified memory that is driver residency plus anonymous memory, with DRM sizes in the unit the kernel printed. On Darwin it is `ioreg` `"In use system memory"` plus process RSS, with `iogpu.wired_limit_mb` and the engine's reported Metal pool written next to the cap. Budget that pool. A 128 GB machine is not automatically a 96 GiB pool: one M4 Max reported 90 GiB.
+- If the recipe's speed depends on a prefix cache, the gate log includes `cached_tokens` from server usage. A cold number and a cache-hit number stay in separate rows.
+- Re-run the needle after an engine bump or a chunked-prefill change. An oMLX 0.8.4 scheduling change cut TTFT and dropped a needle (`references/gotchas.md`).
 
 ## 5. Prove the published build equals the best
 
@@ -51,7 +53,7 @@ A tuned config is only useful if someone else can rebuild it and get the same re
   - the vision response;
   - the check and test logs;
   - the experiment log (`PLAN.md`, `THEORY.md`, ledger).
-- **Grep the bundle** for secrets, credential-file paths, tokens, personal emails and home-directory usernames before pushing.
+- **Grep the bundle** for secrets, credential-file paths, tokens, personal emails and home-directory usernames before pushing. A bench config may name `api_key_env`. It must not contain the key. The environment variable stays on the machine that runs the server.
 - **State in the README** which numbers come from the gates and which from the hill-climb harness, and how each was measured.
 
 ## 7. Results card or poster (optional)
