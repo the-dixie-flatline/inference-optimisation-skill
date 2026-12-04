@@ -8,7 +8,7 @@ description: >
   and with full-context stability. Computes the theoretical ceiling first, runs
   noise-controlled A/B experiments, keeps a ledger, and qualifies the winner before
   publishing it. Use when asked to optimise, tune, speed up, benchmark or hill-climb
-  a model server (vLLM, SGLang, llama.cpp, ExLlama/TabbyAPI, MLX, TensorRT-LLM...),
+  a model server (vLLM, SGLang, llama.cpp, ExLlama/TabbyAPI, MLX, OMLX, TensorRT-LLM...),
   to find the maximum possible tok/s on a machine, or to publish a tuned recipe.
   Triggers: hill climb, tok/s, decode speed, prefill speed, MTP, EAGLE, draft model,
   speculative decoding, KV cache, TTFT, startup time, theoretical maximum.
@@ -33,7 +33,7 @@ Detailed references, read when needed:
 - `references/levers.md`: levers by area, ordered by typical payoff, with measured evidence.
 - `references/gotchas.md`: engine- and hardware-specific traps.
 - `references/publishing.md`: qualification gates, pinning, poster and report.
-- `scripts/`: an engine-agnostic harness. It has a bench, ceiling calculator, memory watchdog, serialized queue and ledger.
+- `scripts/`: an engine-agnostic harness. It has a bench, ceiling calculator, memory watchdog, serialized queue and ledger. The behavior in this skill is [fork PR #1](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/1) (`ceiling.py`, `5ea6665`), [fork PR #2](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/2) (`bench.py`, `708e45e`), [fork PR #3](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/3) (`queue.sh`, `e158403`), and [fork PR #4](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/4) (`mem.sh`, `e4fa776`). This documentation is fork PR #5 and is meant to merge after those four. Until they are on `main`, the scripts in this tree are still upstream `fda968e`. Upstream items are `sybil-solutions/inference-optimisation-skill#N`.
 
 ## 0. Before touching anything
 
@@ -44,7 +44,9 @@ Detailed references, read when needed:
   - Which quality changes are allowed: lossless only, or labelled lossy trades such as int8 prefill.
 - **Inventory the machine:**
   - accelerator, memory type and size, and whether memory is unified;
-  - driver, engine version, model, quantization, current launch command.
+  - driver, engine version, model, quantization, current launch command;
+  - other residents that hold a memory reservation (a VM or a container runtime counts even when it serves no model).
+- **On Apple Silicon, write down the Metal pool the engine reports** (llama.cpp: `llama-cli --list-devices`) and `sysctl -n iogpu.wired_limit_mb`. A value of 0 means the macOS default policy, about 67% of RAM at 24 GB and below and about 75% at 32 GB and above (~96 GiB on 128 GB). It is not a 0-byte cap. A tuned value is `value × 1024 × 1024` bytes, so `92160` is 90.00 GiB. One 128 GB M4 Max printed `92160`, and `llama-cli --list-devices` showed `MTL0` at 92160 MiB. Budget that pool. See `references/gotchas.md`.
 - **Measure, don't trust spec sheets:**
   - real memory bandwidth (device copy);
   - real matmul throughput (large GEMM);
@@ -67,8 +69,10 @@ Compute the theoretical maximum for each metric before optimising (`scripts/ceil
   - LM head;
   - KV read at the working context.
   - Divide by measured bandwidth.
-  - Speculative decoding divides the target's bytes by the accepted length. It also adds the draft's bytes, and the draft's LM head is often the biggest part.
-- **Prefill is compute bound.** FLOPs per token ≈ 2 × active params, plus attention at about 4 × layers × hidden × position. Divide by ~50% of measured peak for a practical ceiling.
+  - For a looped model, set `layer_visit_multiplier` from the model config. A missing key is 1. JSON null is an error. It scales dense and routed-expert bytes on decode, and the linear and attention terms on prefill. KV stays outside it unless `kv_per_visit` is set. The LM head, draft weights, and recurrent state stay outside it (`state_visit_multiplier` is the state knob). Confirm the visit count before quoting a percent of ceiling. Inkling 2 Mini (`inkling2_loop`) is `(12 + 12 × 3) / 24 = 2`.
+  - Speculative decoding divides the step's bytes by the accepted length. Draft weights are added once per step for the whole step, not once per stream. The draft LM head is often the biggest part of that addition.
+  - At concurrency N the aggregate ceiling is `bandwidth × accepted_length × N / step_bytes`. `accepted_length` has to satisfy `1 <= accepted_length <= drafts + 1`. Recurrent state defaults to `2 × recurrent_state_gb` per verified token per stream. KV stays per stream. See `references/ceilings.md`.
+- **Prefill is compute bound.** FLOPs per token ≈ `layer_visit_multiplier` × (2 × active params, plus attention at about 4 × layers × heads × head_dim × position). `extra_flops_per_token` is not scaled. Divide by ~50% of measured peak for a practical ceiling.
 - **TTFT floor:** one forward pass plus tokenize and schedule.
 - **Startup floor:** weight read from disk or page cache plus allocation, assuming JIT and graph caches persist.
 - **KV:** bytes per token per layer × the layers that actually have KV (hybrid models have few). That gives how many full-length sequences fit under the memory cap.
@@ -81,17 +85,24 @@ Report progress as a percentage of the practical ceiling. If the user's target i
 2. **Control for noise.** Run-to-run noise is typically ±5–10%.
    - Take ≥6 decode samples per run and use the median.
    - Run controls on both sides of each candidate: control, candidate, control.
-   - Accept only if the candidate beats both neighbouring controls on its target metric and regresses nothing by more than ~3%.
+   - Accept only if the candidate beats both neighbouring controls on its target metric, beats the better neighbour by more than the A/A noise floor, and regresses nothing by more than ~3%.
+   - Measure that floor on this host with `python3 scripts/bench.py aa ledger.jsonl --name PREFIX --metric c1_decode`. It needs at least 5 matching rows (10 or more is better). The printed floor is never negative: it is the largest no-change win over the better neighbour, or 0 when none beat that neighbour. A failed row is not paired with the runs on either side.
    - Repeat any single surprising win.
-3. **Keep the environment fixed.** Stay on AC power, on a fixed performance profile, with an idle host and no other GPU jobs.
-   - Make the harness refuse to run otherwise.
+3. **Keep the environment fixed.** Stay on AC power, on a fixed performance profile, with no other GPU jobs.
+   - Other residents still count. A VM or container runtime with a memory reservation is part of the host even when it serves no model. Put it in the inventory, and measure the A/A floor with it running.
+   - Make the harness refuse to run on battery (`require_ac`) and past the memory cap.
    - Record the state at the end of each run, and void the run if it changed.
    - Restore any profile you changed when you finish, and tell the user.
-4. **Run one GPU job at a time.** Serialize them with a lock (`scripts/queue.sh`).
-   - Never use `pkill -f`/`pgrep -f` patterns that can match your own shell.
-   - Detach long queues (`setsid nohup … &`) so they survive agent restarts.
+4. **Run one GPU job at a time.** Serialize them with `scripts/queue.sh`.
+   - The lock is always an atomic `mkdir` of the lock directory, with the holder's pid recorded. When `flock` is on `PATH`, the same caller also holds `flock` on the lock file, so a flock caller and a mkdir-only caller exclude each other.
+   - A holder is live only when `ps` shows that pid's command still contains `queue.sh` and the pid is not this process. An empty, non-numeric, or recycled pid whose command is not `queue.sh` is stale. The stale directory is claimed with `rename`, not deleted in place, so an unrelated process does not wedge the queue. A live `queue.sh` is waited on.
+   - Each argument writes `runs-<name>-<utc>-<pid>-<pos>.log`. `queue.sh base cand base` keeps both controls. The queue exits non-zero if any arm fails.
+   - Never use `pkill -f`/`pgrep -f` patterns that can match your own shell. On interrupt the queue sends `kill -TERM` to the bench process group.
+   - Detach long queues with `nohup bash scripts/queue.sh … > queue.log 2>&1 < /dev/null & disown`. Stock macOS has no `setsid`, and `queue.sh` does not call it.
 5. **Enforce the memory cap with a watchdog** that kills the run.
-   - On unified memory, GPU allocations do not show in cgroup counters or MemAvailable. Measure driver residency (e.g. `drm-resident-*` in `/proc/<pid>/fdinfo`, `nvidia-smi`, or `ioreg`/`vm_stat` on Apple) plus process anonymous memory.
+   - On unified memory, GPU allocations do not show in cgroup counters or MemAvailable.
+   - On Linux, measure driver residency (`drm-resident-*` in `/proc/<pid>/fdinfo`, in the B/KiB/MiB unit the kernel printed, or `nvidia-smi`) plus process anonymous memory.
+   - On Darwin, point a per-process cap at `mem.sh omlx-server auto` or `mem.sh inference auto`. `auto` is per-process RSS and does not add Metal. `metal` is system-wide `"In use system memory"`. `unified` is `max(RSS, system Metal)`. Both of those include WindowServer and every other Metal client. Never add RSS and Metal. The ledger stores `mem_peak_gib` from the probe's stdout integer. `iogpu.wired_limit_mb`, current `vm.swapusage`, and since-boot `vm_stat` counters come from `mem.sh --report` (or the stderr summary). They are not ledger fields. See `references/gotchas.md`.
 6. **Stability gates.** A config is only "best" after it passes:
    - a long-context retrieval run, with needles in a ~50% then ~100% context document, found exactly;
    - a soak with concurrent full-length requests, if the KV pool is sized for N users;
@@ -99,7 +110,7 @@ Report progress as a percentage of the practical ceiling. If the user's target i
 7. **Never force-kill a server mid-batch.** Abort requests, wait for the drain, then stop with a timeout. A forced stop mid-prefill has caused GPU driver faults.
 8. **Verify outputs, not just speed.** Flag degenerate or looping output, failed requests and an idle GPU. A suspiciously fast result is usually broken output.
 9. **Log everything in `PLAN.md`,** including failures and why they failed. Negative results are the most reusable output.
-10. **Secrets:** never ask twice for a credential the user already saved. Never print it, and never copy it or its path into anything published.
+10. **Secrets:** never ask twice for a credential the user already saved. Never print it, and never copy it or its path into anything published. When the server requires a bearer token, set `api_key_env` in the bench config to the name of the environment variable that holds it (`--api-key-env` does the same for one run). The harness reads that variable at startup, sends `Authorization: Bearer` on `/v1/models` and on chat requests, and exits if the variable is empty or unusable. The token is not written to the config, the ledger, or the log. The variable name is not written to the ledger either.
 
 ## 3. The loop
 
@@ -113,29 +124,30 @@ baseline → profile → pick the lever with the largest (ceiling gap × likelih
 
 Cheapest first; see `references/levers.md` for evidence.
 
-1. **Persistent JIT, compile and graph caches** (startup −50–70%). Also use eager safetensors loading instead of mmap where it is slow.
-2. **Decode graphs** (CUDA/XPU graphs): often 2× c1 on their own.
-3. **Speculative decoding:**
+1. **On a new machine, bake off the engines already installed** before tuning flags. On the Macs in [sybil-solutions/inference-optimisation-skill#7](https://github.com/sybil-solutions/inference-optimisation-skill/pull/7) and [sybil-solutions/inference-optimisation-skill#23](https://github.com/sybil-solutions/inference-optimisation-skill/pull/23), the engine moved Inkling more than the later config levers. Read the startup log after every engine bump.
+2. **Persistent JIT, compile and graph caches** (startup −50–70%). Also use eager safetensors loading instead of mmap where it is slow.
+3. **Decode graph capture, on CUDA and XPU backends:** often 2× c1 on their own. Apple Silicon / Metal has no CUDA graph and no XPU graph to capture. On those runs the early levers are the engine, a ceiling that includes loop visits, and the measured Metal pool.
+4. **Speculative decoding:**
    - Choose the method (built-in MTP, EAGLE, a draft model, n-gram).
-   - Sweep draft length per concurrency and context; the best length differs.
+   - Sweep draft depth separately for fresh prose, copy-from-context or code edits, and replayed agent turns. One depth does not win all three. Also sweep per concurrency and context. [sybil-solutions/inference-optimisation-skill#19](https://github.com/sybil-solutions/inference-optimisation-skill/pull/19) is the statement of why; the draft counts in that pull request belong to its 2× RTX 3060 box.
    - Prune the draft LM head's vocabulary.
    - Keep sampling on the GPU.
    - Make sure verify runs with decode-style attention.
-4. **Concurrency and KV sizing:**
+5. **Concurrency and KV sizing:**
    - Set max running requests and the KV pool to N × context.
    - For hybrid SSM/GDN models, size the state slots. They, not KV, often cap concurrency.
-   - Explicitly enable prefix caching and confirm `cached_tokens` > 0.
-5. **Prefill:**
+   - Explicitly enable prefix caching and read the per-phase lists: `c1_cached_tokens`, `c<N>_cached_tokens`, `prefill_<L>_cached_tokens`, and `long.cached_tokens`. The top-level `cached_tokens` is the sum of non-negative hits across the whole run, or absent when every sample omitted the field. A missing field is not stored as 0. Nested `prompt_tokens_details` wins when it has a non-negative count among `cached_tokens`, `cache_read_input_tokens`, and `prompt_cache_hit_tokens`; otherwise the same names at the top level count. A cold unique prompt should show 0, or an omitted field, on that phase. `cached_token_rate` is cached tokens divided by prompt tokens where both exist.
+6. **Prefill:**
    - Tune chunk size; it trades throughput against decode stalls.
    - Use a faster attention library.
    - Use int8/fp8 prefill GEMMs as a labelled quality trade.
    - Avoid padding cliffs in grouped MoE GEMMs.
-6. **Kernel thread and tile sizes:** defaults are often tuned for a bigger card.
-7. **Kernel work:** profile, read the ISA, fix the dominant kernel. Do this only after config levers plateau.
+7. **Kernel thread and tile sizes:** defaults are often tuned for a bigger card.
+8. **Kernel work:** profile, read the ISA, fix the dominant kernel. Do this only after config levers plateau.
 
 ### When a lever fails
 
-- **If kernel-count reductions (fusion) give nothing** under graphs, the time is inside the main kernels. Stop fusing.
+- **If kernel-count reductions (fusion) give nothing** under CUDA or XPU graphs, the time is inside the main kernels. Stop fusing. Metal runs have no graph capture to hide launch overhead in.
 - **If higher acceptance doesn't give higher tok/s,** the draft costs too much. Measure per-step time.
 - **If a weird result appears,** suspect the measurement first: tokens counted per streamed chunk, prompt length not measured with the real tokenizer, cache hits, thermal state, or the battery.
 

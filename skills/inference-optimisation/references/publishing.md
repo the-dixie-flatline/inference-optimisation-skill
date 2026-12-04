@@ -11,7 +11,7 @@ A tuned config is only useful if someone else can rebuild it and get the same re
 
 - **Pin everything:**
   - the base image by digest;
-  - the engine and kernel source by commit;
+  - the engine and kernel source by commit (on Apple Silicon, the llama.cpp build number or the OMLX version, and A/B that pin against the previous one);
   - Python packages by version (fail the build if `pip freeze` differs);
   - weights by repository revision.
 - **Build from a clean checkout of the exact recipe commit.** Keep the build log as evidence.
@@ -28,11 +28,13 @@ A tuned config is only useful if someone else can rebuild it and get the same re
 2. **Chat:** a short answer with a stop finish.
 3. **Reasoning:** thinking separated from content, with the correct answer.
 4. **Tools:** a full round trip. The model calls the tool, receives the result, and quotes a code from it.
-5. **Context:** a needle in a document at about 85% of the window, answered exactly.
+5. **Context:** needles at about 50% of the window and then at about 100%, answered exactly. Same two depths as the hill-climb gate.
 6. **Speed:** single-user decode over the first 30 s after the first token, with no output cap, counted with the server tokenizer, above a floor.
 - Also check **vision** if the model has it, plus a **concurrent full-length soak** if the recipe advertises N users at full context.
 - Gate the same config more than once if acceptance ramps up (draft methods with warm-up). Never publish a "validated" result from a single wave.
-- Record peak memory: driver residency plus anon on unified memory.
+- Record peak memory. On Linux unified memory that is driver residency plus anonymous memory, with DRM sizes in the unit the kernel printed. On Darwin the per-process figure is `mem.sh <server> auto` (RSS). Do not add it to system Metal. `metal` and `unified` include WindowServer. Write `iogpu.wired_limit_mb` from `mem.sh --report` and the engine's reported Metal pool next to the cap. A value of 0 is the macOS default policy. A 128 GB machine is not automatically a 96 GiB pool: one M4 Max printed `92160`, which is 90.00 GiB. The ledger column `mem_peak_gib` is the probe stdout only.
+- If the recipe's speed depends on a prefix cache, publish the per-phase lists (`prefill_<L>_cached_tokens`, `long.cached_tokens`). The top-level `cached_tokens` is the sum of non-negative hits across the run. A cold run and a cache-hit run stay in separate ledger rows. An omitted field is not a zero.
+- Re-run the needle after an engine bump or a chunked-prefill change. An oMLX 0.8.4 scheduling change cut TTFT and dropped a needle (`gotchas.md`).
 
 ## 5. Prove the published build equals the best
 
@@ -51,7 +53,7 @@ A tuned config is only useful if someone else can rebuild it and get the same re
   - the vision response;
   - the check and test logs;
   - the experiment log (`PLAN.md`, `THEORY.md`, ledger).
-- **Grep the bundle** for secrets, credential-file paths, tokens, personal emails and home-directory usernames before pushing.
+- **Grep the bundle** for secrets, credential-file paths, tokens, personal emails and home-directory usernames before pushing. A bench config may name `api_key_env`. It must not contain the key, and the ledger does not store the variable name either. The environment variable stays on the machine that runs the server.
 - **State in the README** which numbers come from the gates and which from the hill-climb harness, and how each was measured.
 
 ## 7. Results card or poster (optional)

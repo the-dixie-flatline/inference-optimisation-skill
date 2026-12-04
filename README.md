@@ -10,7 +10,26 @@ An agent skill for **hill-climbing the speed of a local LLM server** on any hard
 
 It works under a memory cap, and every result has to survive a full-context stability check.
 
-It encodes how we actually got these speedups. It is not a list of flags. The workflow:
+## Fork and attribution
+
+This repository is an actively maintained fork of [sybil-solutions/inference-optimisation-skill](https://github.com/sybil-solutions/inference-optimisation-skill).
+
+The original skill was written by [0xSero](https://github.com/0xSero) and the Sybil Solutions contributors, and released under the MIT License (copyright 2026 Sybil Solutions contributors). `LICENSE` in this tree is that notice, unchanged. Forking and adapting the skill is allowed under that license, and this copy keeps the notice with it.
+
+Upstream `main` is the single commit `fda968e` (17 Nov 2026). The open community queue on that repository had not been merged. This fork takes the measurement procedure from that snapshot and lands the fixes that make it usable on Apple Silicon, macOS, and OMLX, along with the other open fixes that belong on any machine. [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) records each upstream issue and pull request, who opened it, and whether this fork is landing it now, holding it for a later round, or leaving it.
+
+The harness behavior in this README is the contract of four open pull requests on this fork, and this documentation is meant to merge after them:
+
+- [fork PR #1](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/1), `ceiling.py` (`5ea6665`)
+- [fork PR #2](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/2), `bench.py` (`708e45e`)
+- [fork PR #3](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/3), `queue.sh` (`e158403`)
+- [fork PR #4](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/4), `mem.sh` (`e4fa776`)
+
+Until those four are on `main`, `scripts/` in this tree is still the upstream snapshot at `fda968e`. Upstream item numbers are written `sybil-solutions/inference-optimisation-skill#N` so they are not read as this fork's pull requests.
+
+Any agent or CLI that can read Markdown can run the procedure. Point it at [`skills/inference-optimisation/SKILL.md`](skills/inference-optimisation/SKILL.md), or paste [`PROMPT.md`](PROMPT.md) as the task. No particular model or editor is required.
+
+It encodes how the original hill-climbs actually got their speedups. It is a measurement procedure. The workflow:
 
 1. Compute the theoretical ceiling.
 2. Change one thing at a time.
@@ -18,8 +37,6 @@ It encodes how we actually got these speedups. It is not a list of flags. The wo
 4. Log every result, including the failures.
 5. Gate on long-context retrieval.
 6. Qualify a clean, pinned build before publishing.
-
-It works with Claude Code and any agent that loads `SKILL.md`-style skills. Any model can also follow it from [`PROMPT.md`](PROMPT.md).
 
 ## What we've been able to accomplish
 
@@ -86,42 +103,39 @@ The skill has three parts:
 - [`gotchas.md`](skills/inference-optimisation/references/gotchas.md): known traps in vLLM, SGLang, llama.cpp and ExLlama, and on Intel, NVIDIA, Apple and AMD hardware.
 - [`publishing.md`](skills/inference-optimisation/references/publishing.md): pinning, clean builds, the six acceptance gates, proving the build matches the best, results cards.
 
-**[`scripts/`](skills/inference-optimisation/scripts): a small, engine-agnostic harness.** It is standard-library Python plus bash.
-- `bench.py` benchmarks any OpenAI-compatible server. It measures:
+**[`scripts/`](skills/inference-optimisation/scripts): a small, engine-agnostic harness.** It is standard-library Python plus bash. The contracts below are fork PRs #1–#4, listed above.
+- `bench.py` ([fork PR #2](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/2)) benchmarks any OpenAI-compatible server (vLLM, SGLang, llama.cpp, MLX, OMLX, and others). Python 3.9+. It measures:
   - startup and short-prompt TTFT;
-  - c1 decode (median of N) and cN aggregate decode;
-  - cold prefill at several lengths;
-  - long-context needle retrieval;
-  - peak memory, with a cap watchdog.
+  - c1 decode, the median of the accepted `--reps` samples (default 6), with a fixed `max_tokens` of 512;
+  - cN aggregate decode from the streams that survive the quality flags (the ledger key still uses the configured N);
+  - cold prefill at several lengths (`max_tokens` 1, `temperature` 0.0);
+  - long-context needle retrieval (`--long`, `max_tokens` 256, temperature from the config, or 0.0 when that key is absent);
+  - peak memory, from the watchdog probe's stdout bytes only (`mem_peak_gib`).
 
-  It flags looping output, failed requests and runs on battery. Token counts come from server usage stats, never from streamed chunks, and everything lands in `ledger.jsonl`.
-- `ceiling.py` computes the theoretical ceilings from a JSON of measured bandwidth and FLOPs plus component sizes.
-- `queue.sh` is a serialized, detachable run queue, for interleaving control/candidate/control runs.
-- `mem.sh` reports a container's real footprint. That includes driver residency on unified-memory GPUs, which cgroups don't see.
+  A run is ok only when every c1 rep is accepted. `LOOP`, `DEGENERATE`, `COALESCED`, and `IMPLAUSIBLE` (default cap 2000 tok/s) are dropped from the median. `COALESCED` means one content-bearing SSE event when `completion_tokens` is greater than 1, including when the usage frame arrives later than 50 ms. Several content events inside a short window stay measurable. `DEGENERATE` is an empty or whitespace body with `completion_tokens` greater than 1, or one character repeated for at least 8 non-space characters. Token counts come from server usage (`prompt_tokens` and `completion_tokens` are required). The ledger field `cached_tokens` is the sum of non-negative cache hits across the run, or omitted when none were reported. `cached_token_rate` is that sum divided by prompt tokens on the samples that reported both. Per-phase lists are `c1_cached_tokens`, `c<N>_cached_tokens`, `prefill_<L>_cached_tokens`, and `long.cached_tokens`. An omitted usage field is left out, not stored as 0. `python3 scripts/bench.py aa ledger.jsonl --name PREFIX --metric c1_decode` prints the A/A noise floor. It needs at least 5 matching rows, and the floor is never negative. When the server requires a bearer token, set `api_key_env` to the name of an environment variable. The value is sent as `Authorization: Bearer` and is not written to the config, the ledger, or the log. The variable name is not written to the ledger either.
+- `ceiling.py` ([fork PR #1](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/1)) computes the theoretical ceilings from a JSON of measured bandwidth and FLOPs plus component sizes. Aggregate decode is `bandwidth * accept * n / step_bytes`. `accept` has to satisfy `1 <= accept <= drafts + 1`. Draft weights are counted once per step, for the whole step. Recurrent state defaults to `2 * recurrent_state_gb * (drafts + 1)` per stream. `layer_visit_multiplier` (default 1 when the key is absent; JSON null is an error) scales dense and routed-expert bytes on decode and the linear and attention terms on prefill. Inkling 2 Mini is `(12 + 12 * 3) / 24 = 2`. On `examples/ceiling-ornith-b390.json` that script prints c1 at 4K of 68 / 88 / 102 and c4 at 4K of 142 / 159 / 174. The script on this branch, still upstream `fda968e`, prints 567 / 607 / 648 for those c4 cells.
+- `queue.sh` ([fork PR #3](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/3)) is a serialized, detachable run queue. It always takes an atomic `mkdir` lock. When `flock` is on `PATH` it also holds `flock`, so the two kinds of caller exclude each other. A holder is live only when `ps` shows that pid is still `queue.sh`. A recycled pid of another command is stale and is claimed with `rename`, so it does not wedge the queue. Each arm writes `runs-<name>-<utc>-<pid>-<pos>.log`, so `queue.sh base cand base` keeps both controls. The queue exits non-zero if any arm fails. Detach with `nohup bash scripts/queue.sh … > queue.log 2>&1 < /dev/null & disown`. The script does not call `setsid`.
+- `mem.sh` ([fork PR #4](https://github.com/the-dixie-flatline/inference-optimisation-skill/pull/4)) is `mem.sh [--report] TARGET [auto|unified|metal]`. On Darwin, `auto` prints per-process RSS and does not add Metal. `metal`, and the target word `metal`, print system-wide `"In use system memory"`. `unified` prints `max(RSS, system Metal)`. Both of those include WindowServer and every other Metal client, so they are the wrong figure for a per-process cap. Never add RSS and Metal. The ioreg read is `ioreg -r -d 1 -c IOAccelerator`. Each of `"In use system memory"=<digits>` and `"Alloc system memory"=<digits>` keeps its own maximum, and Alloc is used only when In-use is absent. The IOReport channel id `6442450945` is not a byte count. `iogpu.wired_limit_mb=0` is the macOS default policy. A tuned value such as `92160` prints as 90.00 GiB. `vm.swapusage` is current swap. `vm_stat` pageouts and swapouts are cumulative since boot. Those lines are on stderr, or on stdout with `--report`. The watchdog stores only the one integer on stdout, so do not pass `--report` as the probe. Target `inference` matches the basename `omlx-server`. A raw substring `srv` matches none of the server basenames, and a miss in `auto` prints `error` and exits non-zero. On Linux, `auto` still sums driver residency and anonymous memory. `mem.sh --to-bytes N [unit]` converts B, KiB, MiB, and GiB. cgroup counters miss unified-memory GPUs.
 
 ## Install
 
-Claude Code (user-level):
+Clone this fork. Any agent or shell on the machine that serves the model can follow it. Copy `skills/inference-optimisation` into whatever skill directory that agent reads, point the agent at `skills/inference-optimisation/SKILL.md`, or paste [`PROMPT.md`](PROMPT.md) as the task.
 
 ```bash
-git clone https://github.com/sybil-solutions/inference-optimisation-skill
-mkdir -p ~/.claude/skills
-cp -r inference-optimisation-skill/skills/inference-optimisation ~/.claude/skills/
+git clone https://github.com/the-dixie-flatline/inference-optimisation-skill
 ```
 
 Then ask, for example:
 
-- "hill-climb decode and prefill for the model on :8000 under a 40 GiB cap"
+- "hill-climb decode and prefill for the model on :8090 under the measured Metal pool"
 - "what's the theoretical max tok/s for this model on this machine?"
-
-Other agents: point them at `skills/inference-optimisation/SKILL.md`, or paste [`PROMPT.md`](PROMPT.md) as the task prompt.
 
 ## Quick start without an agent
 
 ```bash
 S=skills/inference-optimisation
 python3 $S/scripts/ceiling.py $S/examples/ceiling-ornith-b390.json        # ceilings
-mkdir -p configs && cp $S/examples/config-existing-server.json configs/base.json   # edit base_url/model
+mkdir -p configs && cp $S/examples/config-existing-server.json configs/base.json   # from the repo root: oMLX on 127.0.0.1:8090, probe mem.sh omlx-server auto; edit model and cap_gib; OMLX_API_KEY is the env-var name, not the token
 python3 $S/scripts/bench.py run configs/base.json --long 131072            # one run
 bash $S/scripts/queue.sh base cand base                                     # interleaved A/B
 python3 $S/scripts/bench.py show                                            # ledger table
@@ -137,8 +151,9 @@ python3 $S/scripts/bench.py show                                            # le
   - real memory, including GPU residency on unified memory.
 - **Speculative decoding is about per-step cost, not acceptance.**
   - Prune the draft head's vocabulary.
-  - Sweep draft length per concurrency and context.
-  - Keep sampling on the GPU.
+  - Sweep draft length per workload (fresh prose, copy-from-context, replayed agent turns), and again per concurrency and context.
+  - Keep sampling on the device that runs the model.
+- **Budget the memory the machine actually wires.** On Apple Silicon, write down the Metal pool the engine reports. `iogpu.wired_limit_mb` of 0 is the macOS default policy (about 75% of RAM at 32 GB and above, ~96 GiB on 128 GB), not a measured 0-byte cap. A tuned Mac that prints `92160` is reporting 90.00 GiB. One 128 GB M4 Max printed `92160`, and `llama-cli --list-devices` showed `MTL0` at 92160 MiB. Do not add process RSS to system Metal: on that Mac an idle oMLX RSS near 18.5 GiB sat beside about 2 GiB of `"In use system memory"`, and a short chat moved the system counter to about 21 GiB while RSS barely moved.
 - **Prove full-context stability** with exact-match needles and a concurrent full-KV soak before calling anything "best".
 - **Write down failures.** Most of the value in `PLAN.md` is the list of things that did *not* work and why.
 
