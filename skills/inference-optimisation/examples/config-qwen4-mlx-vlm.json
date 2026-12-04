@@ -1,0 +1,24 @@
+{
+  "name": "qwen4-35b-a3b-mlx-vlm",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "Qwen4-35B-A3B",
+  "concurrency": 1,
+  "prefill_lengths": [4096],
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 20,
+  "min_p": 0,
+  "presence_penalty": 0,
+  "repetition_penalty": 1.0,
+  "reasoning_effort": "high",
+  "preserve_thinking": true,
+  "mtp_enabled": false,
+  "fail_on_cached_prefill": true,
+  "require_ac": true,
+  "memory": {
+    "cap_gib": 90,
+    "probe": ["bash", "skills/inference-optimisation/scripts/mem.sh", "mlx_vlm", "auto"],
+    "interval_s": 3,
+    "telemetry": true
+  }
+}

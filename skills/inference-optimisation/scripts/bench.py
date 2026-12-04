@@ -5,7 +5,7 @@ TabbyAPI, MLX-LM server, LM Studio, Ollama's /v1, oMLX, ...).
 Python 3.9+ and the standard library only.
 
   python3 bench.py run configs/NAME.json [--long N] [--skip-cN] [--reps 6]
-      [--api-key-env VAR] [--max-plausible-tps N]
+      [--api-key-env VAR] [--max-plausible-tps N] [--fail-on-cached-prefill]
   python3 bench.py show [ledger.jsonl]
   python3 bench.py aa [ledger.jsonl] [--name PREFIX] [--metric c1_decode]
 
@@ -21,7 +21,12 @@ Config (JSON):
     "prefill_lengths": [4096, 32768],              # prompt tokens for cold prefill (sized via /tokenize when it exists)
     "extra_body": {"chat_template_kwargs": {"enable_thinking": false}},  # merged into every request
     "temperature": 0.6,
-    "memory": {"cap_gib": 46, "probe": ["bash", "mem.sh", "srv"], "interval_s": 3},  # probe prints bytes
+    "top_p": 0.8, "top_k": 20, "min_p": 0, "presence_penalty": 1.5, "repetition_penalty": 1.0,
+    "reasoning_effort": "off", "preserve_thinking": true,
+    "chat_template_kwargs": {"enable_thinking": false},
+    "mtp_enabled": false, "mtp_depth": 1,
+    "fail_on_cached_prefill": false,
+    "memory": {"cap_gib": 46, "probe": ["bash", "mem.sh", "srv", "auto"], "interval_s": 3, "telemetry": false},
     "require_ac": true,                            # refuse to run on battery (Linux / macOS)
     "api_key_env": "MY_SERVER_KEY",                # optional: send Authorization: Bearer $MY_SERVER_KEY
     "max_plausible_tps": 2000                      # decode rates above this are IMPLAUSIBLE and dropped from medians
@@ -32,9 +37,17 @@ as a bearer header. It is not written to the config file, the ledger, or the log
 
 Decode speed probes keep a fixed `max_tokens` budget so A/B medians do not depend on how long the model talks.
 A natural stop is not required. Server usage stats are required; a response without them fails the run.
-`extra_body` is merged first and cannot turn off `max_tokens`, `stream`, or usage streaming.
-A run is ok only when every c1 rep is accepted. LOOP, DEGENERATE, COALESCED (a single content-bearing
-SSE event, even if usage arrives later), and IMPLAUSIBLE samples are dropped from the median.
+Named sampler and thinking fields are applied first. `extra_body` deep-merges on top, so a
+user key wins, including `chat_template_kwargs`. `max_tokens`, `stream`, and usage streaming
+are forced after that merge. An explicit temperature argument (prefill is 0.0, `--long` is
+the config temperature) is applied after `extra_body`.
+A run is ok only when every c1 rep is accepted. LOOP, DEGENERATE, COALESCED (a single
+content-bearing SSE event, even if usage arrives later, including one MTP verify dumped
+as one event), and IMPLAUSIBLE samples are dropped from the median. Several content-bearing
+events stay measurable when each event carries more than one token. `thinking_truncated`
+is recorded and does not drop the sample. `fail_on_cached_prefill` fails the run when any
+`prefill_*_cached_tokens` is greater than 0. On Darwin, `memory.telemetry` true also records
+`mem_metal_gib` and `swap_delta_mib`. Those are not added to `mem_peak_gib`.
 
 Measurements (token counts come from the server's usage stats, never from streamed chunks):
   startup_s, ttft_short_ms, c1_decode (median of accepted --reps samples), c1_all, c1_samples,
@@ -181,15 +194,247 @@ def token_count_from_payload(payload):
     return None
 
 
-def measure_sample(t0, t_first, t_end, text, usage, content_events=1):
+_SAMPLER_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty")
+_EFFORTS = ("off", "low", "high", "xhigh")
+_ACCEPTED_FIELDS = ("accepted_prediction_tokens", "mtp_accepted_length", "accepted_draft_tokens")
+_REJECTED_FIELDS = ("rejected_prediction_tokens", "mtp_rejected_length", "rejected_draft_tokens")
+_RATE_FIELDS = ("acceptance_rate", "mtp_acceptance_rate", "spec_accept_rate")
+_TELEMETRY_KEYS = ("rss_bytes", "metal_in_use_bytes", "swap_used_bytes")
+
+
+def _cfg_bool(cfg, name):
+    if name not in cfg or cfg[name] is None:
+        return None
+    value = cfg[name]
+    if not isinstance(value, bool):
+        raise ValueError("%s must be a boolean, got %r" % (name, value))
+    return value
+
+
+def _sampler_value(cfg, name):
+    if name not in cfg or cfg[name] is None:
+        return None
+    value = cfg[name]
+    if name == "top_p":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not (0 < float(value) <= 1):
+            raise ValueError("top_p must be in (0, 1], got %r" % (value,))
+        return value
+    if name == "min_p":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not (0 <= float(value) <= 1):
+            raise ValueError("min_p must be in [0, 1], got %r" % (value,))
+        return value
+    if name == "top_k":
+        number = _as_int(value)
+        if number is None or number < 0:
+            raise ValueError("top_k must be an integer >= 0, got %r" % (value,))
+        return number
+    if name in ("presence_penalty", "repetition_penalty"):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("%s must be a finite number, got %r" % (name, value))
+        return value
+    raise ValueError("unknown sampler field %s" % name)
+
+
+def chat_request_body(cfg, prompt, max_tokens, temperature=None):
+    """JSON body for one chat completion.
+
+    Named sampler and thinking fields are applied first. `extra_body` deep-merges
+    on top and wins on keys it sets, including nested `chat_template_kwargs`.
+    `max_tokens`, `stream`, and `stream_options.include_usage` are forced after
+    that merge. When `temperature` is not None it is applied last, so prefill
+    stays at 0.0 and `--long` stays on the config temperature.
+    """
+    if not isinstance(cfg, dict):
+        raise ValueError("config must be an object")
+    body = {
+        "model": cfg.get("model"),
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": cfg.get("temperature", 0.6),
+    }
+    for name in _SAMPLER_KEYS:
+        value = _sampler_value(cfg, name)
+        if value is not None:
+            body[name] = value
+    template = {}
+    raw_template = cfg.get("chat_template_kwargs")
+    if raw_template is not None:
+        if not isinstance(raw_template, dict):
+            raise ValueError("chat_template_kwargs must be an object, got %r" % (raw_template,))
+        template.update(raw_template)
+    if "reasoning_effort" in cfg and cfg["reasoning_effort"] is not None:
+        effort = cfg["reasoning_effort"]
+        if not isinstance(effort, str) or effort not in _EFFORTS:
+            raise ValueError(
+                "reasoning_effort must be one of off, low, high, xhigh, got %r" % (effort,))
+        template["reasoning_effort"] = effort
+    if "preserve_thinking" in cfg and cfg["preserve_thinking"] is not None:
+        if not isinstance(cfg["preserve_thinking"], bool):
+            raise ValueError("preserve_thinking must be a boolean, got %r" % (cfg["preserve_thinking"],))
+        template["preserve_thinking"] = cfg["preserve_thinking"]
+    if template:
+        body["chat_template_kwargs"] = template
+    _cfg_bool(cfg, "mtp_enabled")
+    _cfg_bool(cfg, "fail_on_cached_prefill")
+    if "mtp_depth" in cfg and cfg["mtp_depth"] is not None:
+        depth = _as_int(cfg["mtp_depth"])
+        if depth is None or depth < 0:
+            raise ValueError("mtp_depth must be an integer >= 0, got %r" % (cfg["mtp_depth"],))
+    extra = cfg.get("extra_body") or {}
+    if extra and not isinstance(extra, dict):
+        raise ValueError("extra_body must be an object, got %r" % (extra,))
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            if key in ("chat_template_kwargs", "stream_options") and isinstance(value, dict):
+                current = body.get(key)
+                merged = dict(current) if isinstance(current, dict) else {}
+                merged.update(value)
+                body[key] = merged
+            else:
+                body[key] = value
+    if temperature is not None:
+        body["temperature"] = temperature
+    body["max_tokens"] = max_tokens
+    body["stream"] = True
+    options = body.get("stream_options")
+    options = dict(options) if isinstance(options, dict) else {}
+    options["include_usage"] = True
+    body["stream_options"] = options
+    return body
+
+
+def _reported_nonneg(mapping, names):
+    if not isinstance(mapping, dict):
+        return None
+    for name in names:
+        if name not in mapping:
+            continue
+        number = _nonneg_int(mapping.get(name))
+        if number is not None:
+            return number
+    return None
+
+
+def _usage_reported(usage, names):
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("completion_tokens_details")
+    found = _reported_nonneg(details, names)
+    if found is not None:
+        return found
+    return _reported_nonneg(usage, names)
+
+
+def _usage_rate(usage):
+    """Acceptance rate only when the server reported one, or both accepted and rejected."""
+    if not isinstance(usage, dict):
+        return None
+    for source in (usage.get("completion_tokens_details"), usage):
+        if not isinstance(source, dict):
+            continue
+        for name in _RATE_FIELDS:
+            if name not in source:
+                continue
+            value = source.get(name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                continue
+            if 0 <= float(value) <= 1:
+                return round(float(value), 4)
+    accepted = _usage_reported(usage, _ACCEPTED_FIELDS)
+    rejected = _usage_reported(usage, _REJECTED_FIELDS)
+    if accepted is None or rejected is None:
+        return None
+    total = accepted + rejected
+    if total <= 0:
+        return None
+    return round(accepted / float(total), 4)
+
+
+def _sampler_record(cfg):
+    """Ledger sampler object. Omitted entirely when no new sampler field is set."""
+    interesting = False
+    record = {}
+    if "temperature" in cfg and cfg["temperature"] is not None:
+        record["temperature"] = cfg["temperature"]
+    for name in _SAMPLER_KEYS:
+        if name in cfg and cfg[name] is not None:
+            record[name] = cfg[name]
+            interesting = True
+    if cfg.get("reasoning_effort") is not None:
+        record["reasoning_effort"] = cfg["reasoning_effort"]
+        interesting = True
+    if "preserve_thinking" in cfg and cfg["preserve_thinking"] is not None:
+        record["preserve_thinking"] = cfg["preserve_thinking"]
+        interesting = True
+    if not interesting:
+        return None
+    return record
+
+
+def _mtp_record(cfg):
+    record = {}
+    if "mtp_enabled" in cfg and cfg["mtp_enabled"] is not None:
+        record["mtp_enabled"] = bool(cfg["mtp_enabled"])
+    if "mtp_depth" in cfg and cfg["mtp_depth"] is not None:
+        record["mtp_depth"] = cfg["mtp_depth"]
+    return record or None
+
+
+def _parse_telemetry(text):
+    """rss, Metal in-use, and swap as separate integers. Any other key is ignored."""
+    fields = {}
+    for line in (text or "").splitlines():
+        if "=" not in line:
+            continue
+        key, raw = line.split("=", 1)
+        key = key.strip()
+        raw = raw.strip()
+        if key not in _TELEMETRY_KEYS or raw == "" or not raw.isdigit():
+            continue
+        fields[key] = int(raw)
+    return fields
+
+
+def _telemetry_command(mcfg):
+    """Second probe for Metal and swap. Never replaces the integer watchdog probe.
+
+    An explicit telemetry_probe is used on any OS. `telemetry: true` rewrites a
+    Darwin mem.sh probe's mode to `telemetry`. Elsewhere it stays off.
+    """
+    if not isinstance(mcfg, dict):
+        return None
+    explicit = mcfg.get("telemetry_probe")
+    if explicit:
+        if isinstance(explicit, (list, tuple)) and explicit and all(isinstance(part, str) and part for part in explicit):
+            return list(explicit)
+        return None
+    if mcfg.get("telemetry") is not True or sys.platform != "darwin":
+        return None
+    probe = mcfg.get("probe")
+    if not isinstance(probe, (list, tuple)) or not probe:
+        return None
+    if not all(isinstance(part, str) and part for part in probe):
+        return None
+    argv = list(probe)
+    if argv[-1] in ("auto", "unified", "metal"):
+        argv[-1] = "telemetry"
+    else:
+        argv.append("telemetry")
+    return argv
+
+
+def measure_sample(t0, t_first, t_end, text, usage, content_events=1, content_text=None,
+                   reasoning_text="", finish_reason=None, max_tokens=None):
     """Turn one streamed completion into a sample.
 
     Raises ValueError when the server did not report prompt_tokens and completion_tokens.
     A completion dumped in a single content-bearing SSE event is coalesced: the rate
     kept for the median is None. That stays true when the usage frame arrives later
     than MIN_DECODE_WINDOW, which is how a one-chunk dump was scored as a real decode.
-    Several content events inside a short window stay measurable; raw_decode is recorded
-    either way so a dropped sample can still be inspected.
+    The same check drops a whole MTP step that arrives as one SSE event (the oMLX
+    0.8.2 `!` flood is that shape). Several content-bearing events stay measurable
+    even when each event carries more than one token. There is no default bypass.
+    Reasoning-only deltas count as content-bearing events. Token splits and MTP
+    acceptance are stored only when the usage object reports them.
     """
     if not isinstance(usage, dict):
         usage = {}
@@ -205,8 +450,15 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1):
         events = 1
     window = t_end - t_first
     raw = ((ct - 1) / window) if ct > 1 and window > 0 else None
+    # One SSE event for the whole completion is unmeasurable, including an MTP
+    # verify that the server dumped as a single event. Several events stay in.
     coalesced = bool(ct > 1 and events <= 1)
-    return {
+    content = text if content_text is None else (content_text or "")
+    reasoning = reasoning_text or ""
+    budget = _as_int(max_tokens)
+    hit_budget = finish_reason == "length" or (budget is not None and ct >= budget)
+    thinking_truncated = bool(hit_budget and not content.strip() and reasoning.strip())
+    sample = {
         "ttft": t_first - t0,
         "decode": None if coalesced else raw,
         "raw_decode": None if raw is None else round(raw, 2),
@@ -220,7 +472,23 @@ def measure_sample(t0, t_first, t_end, text, usage, content_events=1):
         "decode_window": window,
         "content_events": events,
         "coalesced": coalesced,
+        "reasoning_chars": len(reasoning),
+        "content_chars": len(content),
+        "thinking_truncated": thinking_truncated,
     }
+    reasoning_tokens = _usage_reported(usage, ("reasoning_tokens",))
+    content_tokens = _usage_reported(usage, ("content_tokens",))
+    accepted = _usage_reported(usage, _ACCEPTED_FIELDS)
+    rate = _usage_rate(usage)
+    if reasoning_tokens is not None:
+        sample["reasoning_tokens"] = reasoning_tokens
+    if content_tokens is not None:
+        sample["content_tokens"] = content_tokens
+    if accepted is not None:
+        sample["mtp_accepted_length"] = accepted
+    if rate is not None:
+        sample["mtp_acceptance_rate"] = rate
+    return sample
 
 
 def assess_sample(sample, max_tps):
@@ -233,6 +501,8 @@ def assess_sample(sample, max_tps):
         flags.append("DEGENERATE")
     if looping(text):
         flags.append("LOOP")
+    if sample.get("thinking_truncated"):
+        flags.append("thinking_truncated")
     decode = sample.get("decode")
     if decode is not None and decode > max_tps:
         flags.append("IMPLAUSIBLE")
@@ -330,22 +600,10 @@ class Server:
 
         `max_tokens`, `stream`, and usage streaming are applied after `extra_body`, so a
         caller cannot turn those off. Speed probes use a fixed budget; they do not wait
-        for a natural stop.
+        for a natural stop. Reasoning and content are counted separately; the concatenated
+        text is what degenerate, loop, and needle checks see.
         """
-        body = {
-            "model": self.cfg["model"],
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": self.cfg.get("temperature", 0.6) if temperature is None else temperature,
-        }
-        extra = self.cfg.get("extra_body") or {}
-        if isinstance(extra, dict):
-            body.update(extra)
-        body["max_tokens"] = max_tokens
-        body["stream"] = True
-        options = body.get("stream_options")
-        options = dict(options) if isinstance(options, dict) else {}
-        options["include_usage"] = True
-        body["stream_options"] = options
+        body = chat_request_body(self.cfg, prompt, max_tokens, temperature=temperature)
         headers = {"Content-Type": "application/json"}
         headers.update(self.auth)
         req = urllib.request.Request(
@@ -353,8 +611,11 @@ class Server:
         t0 = time.monotonic()
         t_first = None
         text = []
+        content_parts = []
+        reasoning_parts = []
         usage = {}
         content_events = 0
+        finish_reason = None
         try:
             with self._open(req, timeout) as response:
                 for raw in response:
@@ -367,23 +628,34 @@ class Server:
                     ev = json.loads(data)
                     if isinstance(ev.get("usage"), dict):
                         usage = _merge_usage(usage, ev["usage"])
-                    event_has_content = False
+                    event_has_payload = False
                     for choice in ev.get("choices") or []:
                         delta = choice.get("delta") or {}
-                        piece = (delta.get("content") or "") + (
-                            delta.get("reasoning_content") or delta.get("reasoning") or "")
-                        if piece:
-                            event_has_content = True
+                        content_piece = delta.get("content") or ""
+                        reasoning_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        if content_piece or reasoning_piece:
+                            event_has_payload = True
                             if t_first is None:
                                 t_first = time.monotonic()
-                            text.append(piece)
-                    if event_has_content:
+                        if content_piece:
+                            content_parts.append(content_piece)
+                            text.append(content_piece)
+                        if reasoning_piece:
+                            reasoning_parts.append(reasoning_piece)
+                            text.append(reasoning_piece)
+                        reason = choice.get("finish_reason")
+                        if reason:
+                            finish_reason = reason
+                    if event_has_payload:
                         content_events += 1
         except AuthError:
             raise
         except urllib.error.URLError:
             raise ValueError("request failed for /v1/chat/completions") from None
-        return measure_sample(t0, t_first, time.monotonic(), "".join(text), usage, content_events)
+        return measure_sample(
+            t0, t_first, time.monotonic(), "".join(text), usage, content_events,
+            content_text="".join(content_parts), reasoning_text="".join(reasoning_parts),
+            finish_reason=finish_reason, max_tokens=max_tokens)
 
     def token_count(self, text, timeout=120):
         """Token count for `text` from the server's tokenize endpoint, or None if it has none.
@@ -604,22 +876,50 @@ class MemWatch(threading.Thread):
     def __init__(self, mcfg, on_trip):
         super().__init__(daemon=True)
         self.mcfg, self.on_trip, self.peak, self.tripped, self.stop = mcfg, on_trip, 0, False, threading.Event()
+        self.telemetry_cmd = _telemetry_command(mcfg)
+        self.metal_peak = None
+        self.swap_first = None
+        self.swap_last = None
+
+    def _sample_cap(self, cap):
+        """Integer probe only. Telemetry text is not a byte count and is not added."""
+        try:
+            proc = subprocess.run(self.mcfg["probe"], capture_output=True, text=True, timeout=30)
+            if proc.returncode != 0:
+                return
+            b = int(proc.stdout.strip() or 0)
+        except Exception:
+            return
+        self.peak = max(self.peak, b)
+        if b > cap and not self.tripped:
+            self.tripped = True
+            log("MEMORY CAP EXCEEDED: %.1f GiB > %.1f GiB" % (b / 2 ** 30, cap / 2 ** 30))
+            self.on_trip()
+
+    def _sample_telemetry(self):
+        if not self.telemetry_cmd:
+            return
+        try:
+            proc = subprocess.run(self.telemetry_cmd, capture_output=True, text=True, timeout=30)
+        except Exception:
+            return
+        if proc.returncode != 0:
+            return
+        fields = _parse_telemetry(proc.stdout)
+        metal = fields.get("metal_in_use_bytes")
+        if metal is not None:
+            self.metal_peak = metal if self.metal_peak is None else max(self.metal_peak, metal)
+        swap = fields.get("swap_used_bytes")
+        if swap is not None:
+            if self.swap_first is None:
+                self.swap_first = swap
+            self.swap_last = swap
 
     def run(self):
         cap = self.mcfg.get("cap_gib", 1e9) * 2 ** 30
         while not self.stop.wait(self.mcfg.get("interval_s", 3)):
-            try:
-                proc = subprocess.run(self.mcfg["probe"], capture_output=True, text=True, timeout=30)
-                if proc.returncode != 0:
-                    continue
-                b = int(proc.stdout.strip() or 0)
-            except Exception:
-                continue
-            self.peak = max(self.peak, b)
-            if b > cap and not self.tripped:
-                self.tripped = True
-                log("MEMORY CAP EXCEEDED: %.1f GiB > %.1f GiB" % (b / 2 ** 30, cap / 2 ** 30))
-                self.on_trip()
+            self._sample_cap(cap)
+            self._sample_telemetry()
 
 
 def _note_cached(bucket, value):
@@ -646,13 +946,48 @@ def _cached_rate(pairs):
     return round(sum(cached for cached, _prompt in pairs) / float(prompt_total), 4)
 
 
-def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_plausible_tps=None):
+def _ledger_sample(sample, sample_flags, accepted):
+    """c1/long sample row. New keys are additive. Unreported token counts stay absent."""
+    row = {
+        "decode": accepted,
+        "raw_decode": sample.get("raw_decode"),
+        "prompt_tokens": sample["prompt_tokens"],
+        "completion_tokens": sample["completion_tokens"],
+        "cached_tokens": sample["cached_tokens"],
+        "coalesced": bool(sample["coalesced"]),
+        "content_events": sample.get("content_events"),
+        "decode_window_s": round(sample["decode_window"], 4),
+        "flags": sample_flags,
+        "reasoning_chars": sample.get("reasoning_chars", 0),
+        "content_chars": sample.get("content_chars", 0),
+        "thinking_truncated": bool(sample.get("thinking_truncated")),
+    }
+    for key in ("reasoning_tokens", "content_tokens", "mtp_accepted_length", "mtp_acceptance_rate"):
+        if key in sample and sample[key] is not None:
+            row[key] = sample[key]
+    return row
+
+
+def _cached_prefill_hit(res):
+    for key, value in res.items():
+        if not (key.startswith("prefill_") and key.endswith("_cached_tokens")):
+            continue
+        number = _nonneg_int(value)
+        if number is not None and number > 0:
+            return True
+    return False
+
+
+def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_plausible_tps=None,
+        fail_on_cached_prefill=False):
     with open(cfg_path, encoding="utf-8") as handle:
         cfg = json.load(handle)
     if api_key_env:
         cfg["api_key_env"] = api_key_env
     if max_plausible_tps is not None:
         cfg["max_plausible_tps"] = max_plausible_tps
+    if fail_on_cached_prefill:
+        cfg["fail_on_cached_prefill"] = True
     srv = Server(cfg)
     res = {"name": cfg["name"], "time": time.strftime("%Y-%m-%dT%H:%M:%S")}
     flags = []
@@ -697,6 +1032,18 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
         if watch:
             watch.start()
     max_tps = float(cfg.get("max_plausible_tps", DEFAULT_MAX_TPS))
+    try:
+        chat_request_body(cfg, "", 1)
+    except ValueError as exc:
+        res.update(ok=False, error="ValueError: %s" % (exc,))
+        flags.append("REQ_FAIL")
+        return finish(res, flags, watch)
+    sampler = _sampler_record(cfg)
+    if sampler:
+        res["sampler"] = sampler
+    mtp = _mtp_record(cfg)
+    if mtp:
+        res["mtp"] = mtp
     cached_seen = []
     rate_pairs = []
     c1 = []
@@ -725,17 +1072,7 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
             c1_cached.append(sample["cached_tokens"])
             _note_cached(cached_seen, sample["cached_tokens"])
             _note_rate(rate_pairs, sample["cached_tokens"], sample["prompt_tokens"])
-            c1_samples.append({
-                "decode": accepted,
-                "raw_decode": sample.get("raw_decode"),
-                "prompt_tokens": sample["prompt_tokens"],
-                "completion_tokens": sample["completion_tokens"],
-                "cached_tokens": sample["cached_tokens"],
-                "coalesced": bool(sample["coalesced"]),
-                "content_events": sample.get("content_events"),
-                "decode_window_s": round(sample["decode_window"], 4),
-                "flags": sample_flags,
-            })
+            c1_samples.append(_ledger_sample(sample, sample_flags, accepted))
         res["c1_decode"] = round(statistics.median(c1), 2) if c1 else None
         res["c1_all"] = c1
         res["c1_samples"] = c1_samples
@@ -793,7 +1130,7 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
                 flags.append(flag)
             found = sum(code in sample["text"] for code in codes)
             actual = sample["prompt_tokens"]
-            res["long"] = {
+            long_row = {
                 "prompt_tokens": actual,
                 "tokenizer_tokens": info["tokenizer_tokens"],
                 "size_source": info["source"],
@@ -802,13 +1139,22 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, api_key_env=None, max_pl
                 "decode": accepted,
                 "cached_tokens": sample["cached_tokens"],
                 "retrieval": "%d/%d" % (found, len(codes)),
+                "reasoning_chars": sample.get("reasoning_chars", 0),
+                "content_chars": sample.get("content_chars", 0),
+                "thinking_truncated": bool(sample.get("thinking_truncated")),
             }
+            for key in ("reasoning_tokens", "content_tokens", "mtp_accepted_length", "mtp_acceptance_rate"):
+                if key in sample and sample[key] is not None:
+                    long_row[key] = sample[key]
+            res["long"] = long_row
             _note_cached(cached_seen, sample["cached_tokens"])
             _note_rate(rate_pairs, sample["cached_tokens"], sample["prompt_tokens"])
             log("long", res["long"])
         res["cached_tokens"] = sum(cached_seen) if cached_seen else None
         res["cached_token_rate"] = _cached_rate(rate_pairs)
-        res["ok"] = len(c1) >= reps
+        if cfg.get("fail_on_cached_prefill") is True and _cached_prefill_hit(res):
+            flags.append("CACHED_PREFILL")
+        res["ok"] = len(c1) >= reps and "CACHED_PREFILL" not in flags
     except Exception as e:
         res.update(ok=False, error="%s: %s" % (type(e).__name__, e))
         flags.append("REQ_FAIL")
@@ -823,6 +1169,10 @@ def finish(res, flags, watch):
     if watch:
         watch.stop.set()
         res["mem_peak_gib"] = round(watch.peak / 2 ** 30, 2)
+        if watch.metal_peak is not None:
+            res["mem_metal_gib"] = round(watch.metal_peak / 2 ** 30, 2)
+        if watch.swap_first is not None and watch.swap_last is not None:
+            res["swap_delta_mib"] = round((watch.swap_last - watch.swap_first) / float(2 ** 20), 2)
         if watch.tripped:
             flags.append("MEM_CAP")
             res["ok"] = False
@@ -1031,6 +1381,7 @@ def main(argv=None):
         reps=reps,
         api_key_env=_opt(argv, "--api-key-env"),
         max_plausible_tps=float(max_tps) if max_tps is not None else None,
+        fail_on_cached_prefill="--fail-on-cached-prefill" in argv,
     )
     return 0 if result.get("ok") else 1
 

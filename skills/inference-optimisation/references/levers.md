@@ -91,3 +91,11 @@ The numbers come from real hill-climbs (see the README's results). Use them as p
   - lookup-table codebooks (4× slower than ALU decode);
   - LSC prefetch (noise);
   - async scheduling (0%).
+
+## Qwen4-35B-A3B on Apple Silicon
+
+- **[S: oMLX / mlx-vlm]** Serve with oMLX ≥ 0.8.5. Homebrew 0.8.4 cannot load `qwen4_moe`. mlx-vlm ≥ 0.8.3 can load BF16 with the floating-point n-gram mmap and is a correctness check, not the serve plan: its server defaults to port 8080, `--mtp` does not split this `qwen4_moe` head on 0.8.3, and it does not load oQ or mlx-lm community packs. mlx-lm 0.31.3 does not load the model.
+- **[S: oMLX]** The 20B n-gram table stays resident on the mapped-row path. `--no-mtp` frees a drafter, not that table. Isolate `--paged-ssd-cache-dir`; a shared dir already holds other models' GDN sidecars. `a8_prefill_enabled` is an M5+ numerics change and is not an M4 speedup. Fused GDN decode is already on.
+- **[S: oMLX]** Lightning MTP (`mtp_enabled`, `mtp_fixed_depth` capped at 8) is mutually exclusive with DFlash. Qwen4 has no DSpark head. Unaligned continuous batches fall back to MTP off. Sweep depth at concurrency 1; turn MTP off for concurrency until the log shows aligned verify is faster. Native kernels need `make kernels` (the DMG ships them; a pip or Homebrew install may not).
+- **[S: Qwen card]** Thinking sampler is T=1.0, top_p 0.95, top_k 20, min_p 0, presence 0, repetition 1.0, `reasoning_effort` high. Non-thinking is T=0.7, top_p 0.8, top_k 20, min_p 0, presence 1.5, repetition 1.0, `reasoning_effort` off (`enable_thinking` false). `preserve_thinking` defaults on. `examples/config-qwen4-omlx.json` is the non-thinking arm. `examples/config-qwen4-mlx-vlm.json` is the thinking correctness check.
+- **[S: quant]** oQ6e of the uncensored revision is the quality default and oQ4e the speed arm, with the n-gram resident until a measured KV says otherwise. 4-bit of the edited routed experts may weaken the ablation. Do not apply the rank-2 LoRA onto an already-quantized stock pack. The 0.8.5 dashboard oQ path ignores `trust_remote_code` (fixed only after the tag). Eager BF16 does not fit a 90 GiB Metal pool.

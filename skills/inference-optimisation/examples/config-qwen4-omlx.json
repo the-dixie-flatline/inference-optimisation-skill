@@ -1,0 +1,27 @@
+{
+  "name": "qwen4-35b-a3b-omlx",
+  "base_url": "http://127.0.0.1:8090",
+  "model": "Qwen4-35B-A3B-Uncensored",
+  "concurrency": 1,
+  "prefill_lengths": [4096],
+  "temperature": 0.7,
+  "top_p": 0.8,
+  "top_k": 20,
+  "min_p": 0,
+  "presence_penalty": 1.5,
+  "repetition_penalty": 1.0,
+  "reasoning_effort": "off",
+  "preserve_thinking": true,
+  "chat_template_kwargs": {"enable_thinking": false},
+  "mtp_enabled": false,
+  "mtp_depth": 1,
+  "fail_on_cached_prefill": true,
+  "api_key_env": "OMLX_API_KEY",
+  "require_ac": true,
+  "memory": {
+    "cap_gib": 90,
+    "probe": ["bash", "skills/inference-optimisation/scripts/mem.sh", "omlx-server", "auto"],
+    "interval_s": 3,
+    "telemetry": true
+  }
+}

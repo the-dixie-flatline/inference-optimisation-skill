@@ -290,6 +290,9 @@ cat >"$tmp/ps-match" << 'EOF'
    103 8000 python3.11 -m mlx_lm.server
    104 9000 /usr/bin/python3 -m vllm_mlx
    105 50 tail -f /Users/x/.omlx/logs/omlx.log
+   106 7000 python3 -m mlx_vlm.server
+   107 1111 python3 -c print
+   108 2222 python3 -m mlx_vlm_extra.server
 EOF
 printf '%s\n' '77961 19417952 omlx-server   ' >"$tmp/ps-live"
 
@@ -315,9 +318,10 @@ RSS_4242=$((19398656 * 1024))
 RSS_LIVE=$((19417952 * 1024))
 RSS_OMLX=$((32768 * 1024))
 RSS_MLX_LM=$((8000 * 1024))
+RSS_MLX_VLM=$((7000 * 1024))
 RSS_VLLM=$((9000 * 1024))
 RSS_WIN=$((512 * 1024))
-RSS_INFER=$(((19398656 + 32768 + 8000 + 9000) * 1024))
+RSS_INFER=$(((19398656 + 32768 + 8000 + 9000 + 7000) * 1024))
 RSS_TWO=$(((19398656 + 512) * 1024))
 PAGEOUTS_LIVE=$((5327 * 16384))
 SWAPOUTS_LIVE=$((16 * 16384))
@@ -566,6 +570,14 @@ darwin omlx
 assert_eq "basename omlx is omlx serve only" "$RSS_OMLX" "$cap_out"
 darwin mlx_lm
 assert_eq "python -m mlx_lm.server counts" "$RSS_MLX_LM" "$cap_out"
+darwin mlx_vlm
+assert_eq "python -m mlx_vlm.server counts" "$RSS_MLX_VLM" "$cap_out"
+assert_not_in "mlx_vlm does not include mlx_vlm_extra" "$((2222 * 1024))" "$cap_out"
+darwin mlx_lm
+assert_eq "mlx_lm does not match mlx_vlm.server" "$RSS_MLX_LM" "$cap_out"
+darwin python
+assert_eq "generic python is not a pattern" "1" "$cap_ec"
+assert_eq "generic python stdout" "error" "$cap_out"
 darwin vllm_mlx
 assert_eq "python -m vllm_mlx counts" "$RSS_VLLM" "$cap_out"
 darwin mlx
@@ -579,6 +591,31 @@ assert_eq "hyphen name does not match underscore module" "1" "$cap_ec"
 darwin inference
 assert_eq "inference rss includes omlx serve and python -m" "$RSS_INFER" "$cap_out"
 assert_eq "inference exit" "0" "$cap_ec"
+assert_not_in "inference does not add the python -c process" "$((1111 * 1024))" "$cap_out"
+
+darwin omlx-server telemetry
+assert_eq "telemetry exit" "0" "$cap_ec"
+assert_eq "telemetry rss" "$RSS_4242" "$(kv "$cap_out" rss_bytes)"
+assert_eq "telemetry metal in use" "$IN_USE_IDLE" "$(kv "$cap_out" metal_in_use_bytes)"
+assert_eq "telemetry swap" "262144" "$(kv "$cap_out" swap_used_bytes)"
+assert_not_in "telemetry does not sum rss and metal" "$((RSS_4242 + IN_USE_IDLE))" "$cap_out"
+assert_not_in "telemetry stdout is not the report dump" "footprint_bytes" "$cap_out"
+assert_in "telemetry stderr says the fields are separate" "does not add them" "$cap_err"
+darwin omlx-server
+assert_eq "auto stdout stays the rss integer" "$RSS_4242" "$cap_out"
+assert_not_in "auto stdout is not key=value" "rss_bytes" "$cap_out"
+
+darwin srv telemetry
+assert_eq "telemetry miss still exits 0" "0" "$cap_ec"
+assert_eq "telemetry miss leaves rss empty" "" "$(kv "$cap_out" rss_bytes)"
+assert_eq "telemetry miss still reports metal" "$IN_USE_IDLE" "$(kv "$cap_out" metal_in_use_bytes)"
+assert_in "telemetry miss warns" "no process matched 'srv'" "$cap_err"
+
+IOREG_EXIT=1 darwin omlx-server telemetry
+assert_eq "telemetry metal failure still exits 0" "0" "$cap_ec"
+assert_eq "telemetry metal failure leaves in-use empty" "" "$(kv "$cap_out" metal_in_use_bytes)"
+assert_eq "telemetry metal failure keeps rss" "$RSS_4242" "$(kv "$cap_out" rss_bytes)"
+unset IOREG_EXIT
 
 # Live command column is the bare basename, rss about 18.52 GiB.
 reset_log
@@ -938,6 +975,13 @@ run PATH="$DOCKPATH" UNAME_LOG="$uname_log" PROC_ROOT="$proc" \
   "$BASH_BIN" "$MEM" srv
 assert_eq "docker top uses the container pids" "0" "$cap_ec"
 assert_eq "docker top drm-memory total" "$MEM_ONLY" "$cap_out"
+
+linux omlx telemetry
+assert_eq "linux telemetry exit" "0" "$cap_ec"
+assert_eq "linux telemetry rss empty" "" "$(kv "$cap_out" rss_bytes)"
+assert_eq "linux telemetry metal empty" "" "$(kv "$cap_out" metal_in_use_bytes)"
+assert_eq "linux telemetry swap empty" "" "$(kv "$cap_out" swap_used_bytes)"
+assert_not_in "linux telemetry is not an error integer" "error" "$cap_out"
 
 printf '\npassed %s failed %s\n' "$pass" "$fail"
 if [ "$fail" -ne 0 ]; then

@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # Print the real memory footprint (bytes) of a model server, for bench.py's memory watchdog.
-#   mem.sh [--report] TARGET [auto|unified|metal]
-#   mem.sh [--report] --pid PID[,PID...] [auto|unified|metal]
+#   mem.sh [--report] TARGET [auto|unified|metal|telemetry]
+#   mem.sh [--report] --pid PID[,PID...] [auto|unified|metal|telemetry]
 #   mem.sh --to-bytes N [B|KiB|MiB|GiB]
 #
-# Default stdout is one integer (bytes) so bench.py can do int(stdout). A failed probe
-# prints "error" on stdout and exits non-zero, so that integer parse does not record 0.
-# --report prints key=value lines (human sizes look like "18.50 GiB").
+# Default stdout for auto, unified, and metal is one integer (bytes) so bench.py
+# can do int(stdout). A failed probe prints "error" on stdout and exits non-zero,
+# so that integer parse does not record 0. --report prints key=value lines
+# (human sizes look like "18.50 GiB"). telemetry is a separate opt-in stdout:
+# rss_bytes, metal_in_use_bytes, and swap_used_bytes, each on its own line.
+# It is not a sum, and it is not the watchdog integer.
 #
 # Modes (Darwin). These are different measurements. Never add RSS to Metal.
-#   auto    Per-process RSS (ps). This is the footprint for a PID, --pid, or a
-#           process name. System-wide Metal is reported beside it and is not the cap.
-#   metal   System-wide GPU "In use system memory" from ioreg. Includes every Metal
-#           client (WindowServer, displays, other processes), not just the server.
-#   unified max(RSS, system Metal). Same warning: the system counter is not this
-#           process. Do not point a per-process memory cap at metal or unified.
+#   auto      Per-process RSS (ps). This is the footprint for a PID, --pid, or a
+#             process name. System-wide Metal is reported beside it and is not the cap.
+#   metal     System-wide GPU "In use system memory" from ioreg. Includes every Metal
+#             client (WindowServer, displays, other processes), not just the server.
+#   unified   max(RSS, system Metal). Same warning: the system counter is not this
+#             process. Do not point a per-process memory cap at metal or unified.
+#   telemetry rss_bytes, metal_in_use_bytes, and swap_used_bytes. Never added.
 # The target word "metal" selects that system counter. It is not a process name.
 # A named target that matches nothing in auto mode exits non-zero. It is not 0 bytes.
 # metal and unified print a warning: those totals include WindowServer and other clients.
@@ -22,7 +26,7 @@
 # Darwin tools:
 #   ioreg -r -d 1 -c IOAccelerator   (depth 1; max across nodes, not a sum)
 #   ps RSS. "inference" matches basenames omlx, omlx-server, llama-server,
-#   llama-cli, mlx_lm, vllm-mlx, vllm_mlx, plus python -m <module>.
+#   llama-cli, mlx_lm, mlx_vlm, vllm-mlx, vllm_mlx, plus python -m <module>.
 #   sysctl -n iogpu.wired_limit_mb  (0 is the default policy, not a 0-byte cap)
 #   vm_stat pageouts/swapouts are cumulative since boot.
 #   sysctl -n vm.swapusage is the swap currently in use.
@@ -40,11 +44,12 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: mem.sh [--report] TARGET [auto|unified|metal]" >&2
-  echo "       mem.sh [--report] --pid PID[,PID...] [auto|unified|metal]" >&2
+  echo "usage: mem.sh [--report] TARGET [auto|unified|metal|telemetry]" >&2
+  echo "       mem.sh [--report] --pid PID[,PID...] [auto|unified|metal|telemetry]" >&2
   echo "       mem.sh --to-bytes N [B|KiB|MiB|GiB]" >&2
   echo "modes: auto = per-process RSS; metal = system-wide GPU in-use;" >&2
   echo "       unified = max(RSS, system Metal), which includes other Metal clients" >&2
+  echo "       telemetry = rss_bytes, metal_in_use_bytes, and swap_used_bytes, not added" >&2
   exit 2
 }
 
@@ -114,6 +119,7 @@ omlx
 llama-server
 llama-cli
 mlx_lm
+mlx_vlm
 vllm-mlx
 vllm_mlx'
 
@@ -317,7 +323,8 @@ rss_query() {
 # $1 is a newline-separated list of executable basenames (or python -m module names).
 # Sets rss_kb and rss_matches. Matches the basename, not a raw substring of the
 # command line. python/python3* also match their -m module (mlx_lm matches
-# mlx_lm.server; mlx does not match omlx-server or mlx_lm).
+# mlx_lm.server; mlx_vlm matches mlx_vlm.server; neither matches the other,
+# and a bare python command is not a pattern).
 # Not called from a command substitution: Bash 3.2 has no BASHPID.
 collect_rss_kb() {
   pat_list=$1
@@ -432,6 +439,26 @@ emit_darwin() {
   fi
 }
 
+# Opt-in Darwin telemetry. Three keys, never a sum, and not the watchdog integer.
+# A missing process leaves rss_bytes empty. Metal in-use is empty unless status
+# is ok (Alloc is a different counter and is not substituted). Swap is empty
+# when vm.swapusage could not be read.
+emit_telemetry() {
+  rss_out=
+  if [ "$rss_matches" -gt 0 ]; then
+    rss_out=$process_rss_bytes
+  fi
+  metal_out=
+  if [ "$metal_status" = "ok" ]; then
+    metal_out=$metal_in_use_bytes
+  fi
+  echo "mem.sh: telemetry lists rss_bytes, metal_in_use_bytes, and swap_used_bytes separately; it does not add them" >&2
+  printf '%s\n' \
+    "rss_bytes=${rss_out}" \
+    "metal_in_use_bytes=${metal_out}" \
+    "swap_used_bytes=${swap_used_bytes:-}"
+}
+
 darwin_main() {
   metal_status=failed
   metal_in_use_bytes=
@@ -480,6 +507,13 @@ darwin_main() {
       fail_probe "$miss_msg"
     fi
     echo "mem.sh: warning: $miss_msg" >&2
+  fi
+
+  # telemetry does not fail closed on a miss or a missing Metal counter.
+  # auto/unified/metal keep the integer stdout contract below.
+  if [ "$mode" = "telemetry" ]; then
+    emit_telemetry
+    exit 0
   fi
 
   use_metal=0
@@ -744,7 +778,7 @@ else
 fi
 
 case "$mode" in
-  auto|unified|metal) ;;
+  auto|unified|metal|telemetry) ;;
   *)
     echo "mem.sh: unknown mode '$mode'" >&2
     exit 2
@@ -752,6 +786,11 @@ case "$mode" in
 esac
 
 os=$(uname -s 2>/dev/null || echo unknown)
+if [ "$mode" = "telemetry" ] && [ "$os" != "Darwin" ]; then
+  echo "mem.sh: telemetry is Darwin Metal in-use and vm.swapusage; fields are empty on this OS" >&2
+  printf '%s\n' "rss_bytes=" "metal_in_use_bytes=" "swap_used_bytes="
+  exit 0
+fi
 if [ "$os" = "Darwin" ]; then
   darwin_main
 else
