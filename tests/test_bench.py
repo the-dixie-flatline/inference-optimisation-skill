@@ -1,0 +1,947 @@
+"""Stdlib tests for the oMLX bench harness. Python 3.9+."""
+import importlib.util
+import io
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SCRIPT = os.path.join(ROOT, "skills", "inference-optimisation", "scripts", "bench.py")
+
+_spec = importlib.util.spec_from_file_location("bench_under_test", SCRIPT)
+bench = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(bench)
+
+TOKEN = "unit-test-bearer-token"
+GAP = 0.12
+GOOD_TEXT = "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs."
+
+
+class ReuseHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _usage(spec):
+    prompt = spec["prompt_tokens"]
+    completion = spec["completion_tokens"]
+    usage = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
+    style = spec.get("cached_style")
+    cached = spec.get("cached", 0)
+    if style == "details":
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    elif style == "top":
+        usage["cached_tokens"] = cached
+    elif style == "both":
+        usage["cached_tokens"] = spec.get("cached_top", 1)
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    return usage
+
+
+def make_handler(state):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+        wbufsize = 0
+
+        def log_message(self, fmt, *args):
+            return
+
+        def setup(self):
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+        def _record(self, body):
+            state.seen.append({
+                "method": self.command,
+                "path": self.path.split("?", 1)[0],
+                "authorization": self.headers.get("Authorization"),
+                "body": body,
+            })
+
+        def _json(self, code, obj):
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._record(None)
+            path = self.path.split("?", 1)[0]
+            if path == "/v1/models":
+                if state.models_status:
+                    self._json(state.models_status, {"error": "denied", "echo": TOKEN})
+                    return
+                self._json(200, {"data": [{"id": "m", "max_model_len": 8192}]})
+                return
+            if path == "/v1/chat/completions":
+                self._sse(state.default)
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            self._record(body)
+            path = self.path.split("?", 1)[0]
+            if path in ("/tokenize", "/v1/tokenize"):
+                self._tokenize(body)
+                return
+            if path == "/v1/chat/completions":
+                if state.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", state.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._sse(_spec_for(state, body))
+                return
+            self._json(404, {"error": "not found"})
+
+        def _tokenize(self, body):
+            if state.tokenize == "missing":
+                self._json(404, {"error": "no tokenizer"})
+                return
+            if state.tokenize == "unauthorized":
+                self._json(401, {"error": "denied", "echo": TOKEN})
+                return
+            if state.tokenize == "stuck":
+                self._json(200, {"count": 1, "tokens": [1], "max_model_len": 8192})
+                return
+            text = _prompt_text(body)
+            count = max(1, len(text) // 4)
+            if state.tokenize == "zero-content" and ("messages" in body or "prompt" in body):
+                count = 0
+            self._json(200, {"count": count, "tokens": [1] * min(count, 8), "max_model_len": 8192})
+
+        def _sse(self, spec):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            def emit(obj):
+                self.wfile.write(b"data: " + json.dumps(obj).encode("utf-8") + b"\n\n")
+                self.wfile.flush()
+
+            content = spec.get("content") or ""
+            usage = _usage(spec) if spec.get("usage", True) else None
+            gap = spec.get("gap_s") or 0
+            reason = spec.get("finish_reason", "length")
+            parts = _split_content(content, spec.get("content_events") or 1)
+            step = (gap / float(len(parts) - 1)) if len(parts) > 1 and gap else 0
+            for index, part in enumerate(parts):
+                if index and step:
+                    time.sleep(step)
+                emit({"choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}]})
+            delay = spec.get("usage_delay") or 0
+            if delay:
+                time.sleep(delay)
+            chunks = spec.get("usage_chunks")
+            if chunks:
+                last = len(chunks) - 1
+                for index, chunk in enumerate(chunks):
+                    emit({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": reason if index == last else None,
+                        }],
+                        "usage": chunk,
+                    })
+            else:
+                event = {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+                if usage is not None:
+                    event["usage"] = usage
+                emit(event)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    return Handler
+
+
+def _split_content(text, count):
+    text = text or ""
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        count = 1
+    count = max(1, count)
+    if count == 1 or not text:
+        return [text]
+    count = min(count, len(text))
+    parts = []
+    for index in range(count):
+        start = int(index * len(text) / count)
+        end = int((index + 1) * len(text) / count)
+        if end > start:
+            parts.append(text[start:end])
+    return parts or [text]
+
+
+def _prompt_text(body):
+    if body.get("messages"):
+        return body["messages"][-1].get("content") or ""
+    if "prompt" in body:
+        return body["prompt"] or ""
+    return body.get("content") or ""
+
+
+def _spec_for(state, body):
+    if state.fail_usage:
+        return {"content": "no usage", "usage": False, "completion_tokens": 4, "prompt_tokens": 4, "gap_s": 0}
+    content = ""
+    if body.get("messages"):
+        content = body["messages"][0].get("content") or ""
+    max_tokens = body.get("max_tokens")
+    if max_tokens == 1:
+        return state.prefill
+    if len(content) < 80 and (max_tokens or 0) <= 16:
+        return state.tiny
+    if state.measured:
+        return state.measured.pop(0)
+    return state.default
+
+
+def tiny_spec():
+    return {
+        "content": "ok",
+        "completion_tokens": 1,
+        "prompt_tokens": 5,
+        "cached": 0,
+        "cached_style": "details",
+        "gap_s": 0,
+        "usage": True,
+        "finish_reason": "stop",
+    }
+
+
+def good_spec(**overrides):
+    spec = {
+        "content": GOOD_TEXT,
+        "completion_tokens": 8,
+        "prompt_tokens": 42,
+        "cached": 15,
+        "cached_style": "details",
+        "gap_s": GAP,
+        "content_events": 8,
+        "usage": True,
+        "finish_reason": "length",
+    }
+    spec.update(overrides)
+    return spec
+
+
+def bang_spec():
+    return {
+        "content": "!" * 64,
+        "completion_tokens": 64,
+        "prompt_tokens": 42,
+        "cached": 4,
+        "cached_style": "details",
+        "gap_s": 0,
+        "usage": True,
+        "finish_reason": "length",
+    }
+
+
+def implausible_spec():
+    return good_spec(completion_tokens=100000, cached=2, finish_reason="length")
+
+
+class State(object):
+    def __init__(self):
+        self.seen = []
+        self.measured = []
+        self.default = good_spec()
+        self.tiny = tiny_spec()
+        self.prefill = good_spec(completion_tokens=1, prompt_tokens=111, cached=9, gap_s=0, finish_reason="length")
+        self.tokenize = "count"
+        self.fail_usage = False
+        self.models_status = None
+        self.redirect_to = None
+
+
+class ServerThread(object):
+    def __init__(self, state):
+        self.httpd = ReuseHTTPServer(("127.0.0.1", 0), make_handler(state))
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.port
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
+class BenchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, self._cwd)
+        self._servers = []
+        self.addCleanup(self._close_servers)
+
+    def _close_servers(self):
+        while self._servers:
+            self._servers.pop().close()
+
+    def serve(self, state=None):
+        state = state or State()
+        server = ServerThread(state)
+        self._servers.append(server)
+        return server, state
+
+    def write_cfg(self, url, **extra):
+        cfg = {
+            "name": "unit",
+            "base_url": url,
+            "model": "m",
+            "concurrency": 1,
+            "prefill_lengths": [],
+            "temperature": 0,
+        }
+        cfg.update(extra)
+        path = os.path.join(self.tmp.name, "cfg.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(cfg, handle)
+        return path
+
+    def run_bench(self, url, reps=1, extra_argv=None, **cfg_extra):
+        path = self.write_cfg(url, **cfg_extra)
+        argv = ["run", path, "--reps", str(reps), "--skip-cN"]
+        if extra_argv:
+            argv.extend(extra_argv)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = bench.main(argv)
+        ledger = []
+        ledger_path = os.path.join(self.tmp.name, "ledger.jsonl")
+        if os.path.exists(ledger_path):
+            with open(ledger_path, encoding="utf-8") as handle:
+                ledger = [json.loads(line) for line in handle if line.strip()]
+        return code, ledger[-1] if ledger else None, buf.getvalue(), path
+
+    def set_env(self, name, value):
+        old = os.environ.get(name)
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+        def restore():
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+
+        self.addCleanup(restore)
+
+    def test_degenerate_catches_bangs_that_looping_misses(self):
+        bangs = "!" * 64
+        self.assertTrue(bench.degenerate(bangs))
+        self.assertFalse(bench.looping(bangs))
+        self.assertFalse(bench.degenerate("!"))
+        self.assertFalse(bench.degenerate(GOOD_TEXT))
+        self.assertTrue(bench.degenerate("!" * 15))
+        self.assertTrue(bench.degenerate(" \n\t", completion_tokens=4))
+        self.assertTrue(bench.degenerate("", completion_tokens=2))
+        self.assertFalse(bench.degenerate("", completion_tokens=1))
+        self.assertFalse(bench.degenerate("   ", completion_tokens=1))
+        self.assertFalse(bench.degenerate("Title\n" + ("=" * 40)))
+        self.assertFalse(bench.degenerate("1001001110010011"))
+
+    def test_coalesced_bang_excluded_from_median(self):
+        state = State()
+        state.measured = [good_spec(cached=15), bang_spec()]
+        server, state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=2)
+        self.assertEqual(code, 1, row)
+        self.assertFalse(row["ok"])
+        self.assertEqual(len(row["c1_all"]), 1)
+        self.assertLess(row["c1_all"][0], bench.DEFAULT_MAX_TPS)
+        self.assertEqual(row["c1_decode"], row["c1_all"][0])
+        self.assertIn("COALESCED", row["flags"])
+        self.assertIn("DEGENERATE", row["flags"])
+        self.assertNotIn("IMPLAUSIBLE", row["flags"])
+        bad = row["c1_samples"][1]
+        self.assertTrue(bad["coalesced"], bad)
+        self.assertLess(bad["decode_window_s"], bench.MIN_DECODE_WINDOW, bad)
+        self.assertIsNone(bad["decode"])
+        self.assertIsNotNone(bad["raw_decode"])
+        self.assertIn("DEGENERATE", bad["flags"])
+        self.assertIn("COALESCED", bad["flags"])
+        self.assertTrue(row["flag_samples"][0]["head"].startswith("!!!!"))
+        measured = [item for item in state.seen if item["body"] and item["body"].get("max_tokens") == 512]
+        self.assertEqual(len(measured), 2)
+        self.assertTrue(all(item["body"]["max_tokens"] == 512 for item in measured))
+        self.assertNotIn("stop", [item["body"].get("finish_reason") for item in measured])
+
+    def test_implausible_rate_excluded_from_median(self):
+        state = State()
+        state.measured = [good_spec(), implausible_spec()]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=2)
+        self.assertEqual(code, 1, row)
+        self.assertFalse(row["ok"])
+        self.assertEqual(len(row["c1_all"]), 1)
+        self.assertLess(row["c1_decode"], bench.DEFAULT_MAX_TPS)
+        self.assertIn("IMPLAUSIBLE", row["flags"])
+        bad = row["c1_samples"][1]
+        self.assertIn("IMPLAUSIBLE", bad["flags"])
+        self.assertIsNone(bad["decode"])
+        self.assertGreaterEqual(bad["decode_window_s"], bench.MIN_DECODE_WINDOW, bad)
+        self.assertFalse(bad["coalesced"], bad)
+        self.assertNotIn("IMPLAUSIBLE", row["c1_samples"][0]["flags"])
+
+    def test_authorization_header_sent_when_api_key_env_set(self):
+        self.set_env("BENCH_TEST_KEY", TOKEN)
+        server, state = self.serve()
+        cfg = {"model": "m", "base_url": server.url, "api_key_env": "BENCH_TEST_KEY"}
+        bench.Server(cfg).chat("Say hello.", 16)
+        self.assertTrue(state.seen)
+        self.assertTrue(all(item["authorization"] == "Bearer " + TOKEN for item in state.seen))
+
+    def test_authorization_header_omitted_when_unset(self):
+        self.set_env("BENCH_TEST_KEY", TOKEN)
+        server, state = self.serve()
+        bench.Server({"model": "m", "base_url": server.url}).chat("Say hello.", 16)
+        self.assertTrue(state.seen)
+        self.assertTrue(all(item["authorization"] is None for item in state.seen))
+
+    def test_api_key_cli_does_not_persist_secret(self):
+        self.set_env("BENCH_TEST_KEY", TOKEN)
+        state = State()
+        state.measured = [good_spec()]
+        server, state = self.serve(state)
+        path = self.write_cfg(server.url)
+        with open(path, encoding="utf-8") as handle:
+            before = handle.read()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = bench.main(["run", path, "--reps", "1", "--skip-cN", "--api-key-env", "BENCH_TEST_KEY"])
+        with open(path, encoding="utf-8") as handle:
+            after = handle.read()
+        with open("ledger.jsonl", encoding="utf-8") as handle:
+            ledger = handle.read()
+        self.assertEqual(code, 0)
+        self.assertEqual(before, after)
+        self.assertNotIn(TOKEN, before)
+        self.assertNotIn(TOKEN, after)
+        self.assertNotIn(TOKEN, ledger)
+        self.assertNotIn(TOKEN, buf.getvalue())
+        authed = [item for item in state.seen if item["path"] == "/v1/chat/completions"]
+        self.assertTrue(authed)
+        self.assertTrue(all(item["authorization"] == "Bearer " + TOKEN for item in authed))
+
+    def test_empty_api_key_env_exits_without_leaking(self):
+        self.set_env("BENCH_EMPTY_KEY", None)
+        with self.assertRaises(SystemExit) as caught:
+            bench.Server({"model": "m", "base_url": "http://127.0.0.1:9", "api_key_env": "BENCH_EMPTY_KEY"})
+        message = str(caught.exception)
+        self.assertIn("BENCH_EMPTY_KEY", message)
+        self.assertNotIn("Bearer", message)
+
+    def test_cached_tokens_from_prompt_tokens_details(self):
+        state = State()
+        state.measured = [good_spec(cached=80, cached_style="details", prompt_tokens=55)]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 0, row)
+        self.assertEqual(row["c1_samples"][0]["cached_tokens"], 80)
+        self.assertEqual(row["c1_cached_tokens"], [80])
+        self.assertEqual(row["cached_tokens"], 80)
+        self.assertEqual(row["c1_samples"][0]["prompt_tokens"], 55)
+
+    def test_cached_tokens_from_top_level_field(self):
+        state = State()
+        state.default = good_spec(cached=40, cached_style="top", gap_s=0, completion_tokens=1)
+        server, _state = self.serve(state)
+        sample = bench.Server({"model": "m", "base_url": server.url}).chat(GOOD_TEXT, 32)
+        self.assertEqual(sample["cached_tokens"], 40)
+        self.assertEqual(sample["prompt_tokens"], 42)
+
+    def test_nested_cached_tokens_win_over_top_level(self):
+        state = State()
+        state.default = good_spec(cached=80, cached_style="both", cached_top=3, gap_s=0, completion_tokens=1)
+        server, _state = self.serve(state)
+        sample = bench.Server({"model": "m", "base_url": server.url}).chat(GOOD_TEXT, 32)
+        self.assertEqual(sample["cached_tokens"], 80)
+
+    def test_missing_usage_exits_nonzero(self):
+        state = State()
+        state.fail_usage = True
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 1)
+        self.assertFalse(row["ok"])
+        self.assertIn("REQ_FAIL", row["flags"])
+        self.assertIn("token usage", row["error"])
+        self.assertNotIn("c1_decode", row)
+
+    def test_noise_floor_counts_false_wins(self):
+        # Middles: 12 beats 10 and 9; 11 beats 9 and 8. Largest margin is 11/9 - 1.
+        vals = [10.0, 12.0, 9.0, 11.0, 8.0]
+        summary = bench.noise_floor(vals)
+        self.assertEqual(summary["runs"], 5)
+        self.assertEqual(summary["triplets"], 3)
+        self.assertEqual(summary["false_wins"], 2)
+        self.assertEqual(summary["false_win_runs"], [2, 4])
+        self.assertAlmostEqual(summary["median"], 10.0, places=5)
+        self.assertAlmostEqual(summary["floor_pct"], 100.0 * (11.0 / 9.0 - 1.0), places=5)
+        text = bench.format_noise_floor(summary, "c1_decode")
+        self.assertIn("2 of 3", text)
+        self.assertIn("22.22%", text)
+        self.assertIn("22.3%", text)
+        flat = bench.noise_floor([5.0, 5.0, 5.0, 5.0, 5.0])
+        self.assertEqual(flat["false_wins"], 0)
+        self.assertAlmostEqual(flat["floor_pct"], 0.0, places=5)
+
+    def test_aa_subcommand_filters_ledger(self):
+        rows = []
+        for i, value in enumerate([10, 12, 9, 11, 8]):
+            rows.append({"name": "aa-%02d" % (i + 1), "ok": True, "c1_decode": value})
+        rows.append({"name": "other", "ok": True, "c1_decode": 1000})
+        rows.append({"name": "aa-bad", "ok": False, "c1_decode": 1})
+        with open("ledger.jsonl", "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = bench.main(["aa", "ledger.jsonl", "--name", "aa", "--metric", "c1_decode"])
+        self.assertEqual(code, 0)
+        self.assertIn("2 of 3", buf.getvalue())
+        self.assertIn("22.22%", buf.getvalue())
+        with open("small.jsonl", "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"name": "a", "ok": True, "c1_decode": 1}) + "\n")
+        import sys
+        stderr = sys.stderr
+        sys.stderr = io.StringIO()
+        try:
+            few = bench.main(["aa", "small.jsonl"])
+        finally:
+            sys.stderr = stderr
+        self.assertEqual(few, 1)
+
+    def test_tokenize_sizes_prompt(self):
+        server, state = self.serve()
+        _prompt, _codes, info = bench.sized_document(
+            bench.Server({"model": "m", "base_url": server.url}), 200, seed=3)
+        self.assertEqual(info["source"], "tokenize")
+        self.assertIsNotNone(info["tokenizer_tokens"])
+        self.assertLessEqual(abs(info["tokenizer_tokens"] - 200), 20)
+        self.assertTrue(any(item["path"] in ("/tokenize", "/v1/tokenize") for item in state.seen))
+        _prompt, _codes, short = bench.sized_document(
+            bench.Server({"model": "m", "base_url": server.url}), 64, seed=64)
+        self.assertEqual(short["source"], "tokenize-unconverged")
+        self.assertGreater(short["tokenizer_tokens"], 0)
+
+    def test_tokenize_falls_back_to_word_estimate(self):
+        state = State()
+        state.tokenize = "missing"
+        server, state = self.serve(state)
+        _prompt, _codes, info = bench.sized_document(
+            bench.Server({"model": "m", "base_url": server.url}), 160, seed=1)
+        self.assertEqual(info["source"], "estimate")
+        self.assertIsNone(info["tokenizer_tokens"])
+        self.assertEqual(info["n_words"], max(4, int(160 / bench.WORD_TOKENS)))
+        self.assertTrue(any(item["path"] == "/tokenize" for item in state.seen))
+
+    def test_prefill_records_usage_prompt_tokens(self):
+        state = State()
+        state.measured = [good_spec()]
+        state.prefill = good_spec(completion_tokens=1, prompt_tokens=111, cached=9, gap_s=0)
+        server, state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1, prefill_lengths=[256])
+        self.assertEqual(code, 0, row)
+        self.assertEqual(row["prefill_256_tokens"], 111)
+        self.assertEqual(row["prefill_256_size_source"], "tokenize")
+        self.assertIsNotNone(row["prefill_256_tokenizer_tokens"])
+        self.assertEqual(row["prefill_256_cached_tokens"], 9)
+        self.assertEqual(row["c1_cached_tokens"], [15])
+        self.assertEqual(row["cached_tokens"], 24)
+        tokenize_hits = [item for item in state.seen if item["path"] in ("/tokenize", "/v1/tokenize")]
+        self.assertTrue(tokenize_hits)
+        self.assertTrue(all(item["authorization"] is None for item in tokenize_hits))
+
+    def test_prefill_estimate_still_records_usage_prompt_tokens(self):
+        state = State()
+        state.tokenize = "missing"
+        state.measured = [good_spec()]
+        state.prefill = good_spec(completion_tokens=1, prompt_tokens=111, cached=0, cached_style=None, gap_s=0)
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1, prefill_lengths=[64])
+        self.assertEqual(code, 0, row)
+        self.assertEqual(row["prefill_64_size_source"], "estimate")
+        self.assertIsNone(row["prefill_64_tokenizer_tokens"])
+        self.assertEqual(row["prefill_64_tokens"], 111)
+
+    def test_loop_samples_are_excluded_and_fail_the_run(self):
+        text = " ".join(["alpha"] * 80)
+        self.assertTrue(bench.looping(text))
+        flags, accepted = bench.assess_sample({
+            "text": text,
+            "coalesced": False,
+            "decode": 40.0,
+            "completion_tokens": 80,
+            "prompt_tokens": 10,
+        }, 2000)
+        self.assertIn("LOOP", flags)
+        self.assertNotIn("COALESCED", flags)
+        self.assertIsNone(accepted)
+        state = State()
+        state.measured = [good_spec(
+            content=text, completion_tokens=80, prompt_tokens=42, cached=0, content_events=8)]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 1, row)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["c1_all"], [])
+        self.assertIn("LOOP", row["c1_samples"][0]["flags"])
+        self.assertFalse(row["c1_samples"][0]["coalesced"])
+
+    def test_whitespace_and_short_floods_are_degenerate(self):
+        for text, tokens in ((" " * 30, 12), ("", 6), ("!" * 15, 15)):
+            flags, accepted = bench.assess_sample({
+                "text": text,
+                "coalesced": False,
+                "decode": 20.0,
+                "completion_tokens": tokens,
+                "prompt_tokens": 8,
+            }, 2000)
+            self.assertIn("DEGENERATE", flags, text)
+            self.assertIsNone(accepted)
+        for text in ("Title\n" + ("=" * 40), "1001001110010011", "OK" * 8):
+            self.assertFalse(bench.degenerate(text, completion_tokens=40), text)
+
+    def test_fast_multi_event_decode_is_not_coalesced(self):
+        usage = {"completion_tokens": 8, "prompt_tokens": 10}
+        sample = bench.measure_sample(1000.0, 1000.0, 1000.045, GOOD_TEXT, usage, content_events=8)
+        self.assertFalse(sample["coalesced"])
+        self.assertAlmostEqual(sample["decode"], 7 / 0.045, places=4)
+        self.assertLess(sample["decode"], bench.DEFAULT_MAX_TPS)
+        flags, accepted = bench.assess_sample(sample, bench.DEFAULT_MAX_TPS)
+        self.assertNotIn("COALESCED", flags)
+        self.assertIsNotNone(accepted)
+        state = State()
+        state.measured = [good_spec(gap_s=0.04, content_events=8, completion_tokens=8)]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 0, row)
+        kept = row["c1_samples"][0]
+        self.assertEqual(kept["content_events"], 8)
+        self.assertFalse(kept["coalesced"])
+        self.assertIsNotNone(kept["decode"])
+        self.assertNotIn("COALESCED", kept["flags"])
+
+    def test_single_event_with_delayed_usage_is_coalesced(self):
+        usage = {"completion_tokens": 64, "prompt_tokens": 10}
+        sample = bench.measure_sample(50.0, 50.0, 50.08, "!" * 64, usage, content_events=1)
+        self.assertGreater(sample["decode_window"], bench.MIN_DECODE_WINDOW)
+        self.assertTrue(sample["coalesced"])
+        self.assertIsNone(sample["decode"])
+        self.assertIsNotNone(sample["raw_decode"])
+        flags, accepted = bench.assess_sample(sample, bench.DEFAULT_MAX_TPS)
+        self.assertIn("COALESCED", flags)
+        self.assertIsNone(accepted)
+        state = State()
+        delayed = bang_spec()
+        delayed["usage_delay"] = 0.08
+        delayed["content_events"] = 1
+        state.measured = [delayed]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 1, row)
+        bad = row["c1_samples"][0]
+        self.assertEqual(bad["content_events"], 1)
+        self.assertTrue(bad["coalesced"])
+        self.assertIsNone(bad["decode"])
+        self.assertIsNotNone(bad["raw_decode"])
+        self.assertGreaterEqual(bad["decode_window_s"], bench.MIN_DECODE_WINDOW)
+
+    def test_noise_floor_is_never_negative_and_all_zero_formats(self):
+        mono = bench.noise_floor([10, 11, 12, 13, 14])
+        self.assertEqual(mono["false_wins"], 0)
+        self.assertEqual(mono["floor_pct"], 0.0)
+        text = bench.format_noise_floor(mono, "c1_decode")
+        self.assertIn("0.00%", text)
+        self.assertIn("no no-change run beat its better neighbour", text)
+        self.assertNotIn("-7", text)
+        zeros = bench.noise_floor([0, 0, 0, 0, 0])
+        rendered = bench.format_noise_floor(zeros, "c1_decode")
+        self.assertIn("0.00%", rendered)
+        self.assertIn("no no-change run beat its better neighbour", rendered)
+        self.assertEqual(zeros["floor_pct"], 0.0)
+
+    def test_aa_skips_triplets_that_contain_a_failed_row(self):
+        rows = [
+            {"name": "aa", "ok": True, "c1_decode": 10},
+            {"name": "aa", "ok": False, "c1_decode": 999},
+            {"name": "aa", "ok": True, "c1_decode": 12},
+            {"name": "aa", "ok": True, "c1_decode": 9},
+            {"name": "aa", "ok": True, "c1_decode": 11},
+            {"name": "aa", "ok": True, "c1_decode": 8},
+            {"name": "other", "ok": True, "c1_decode": 1},
+        ]
+        with open("ledger.jsonl", "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+        summary = bench.noise_floor([
+            {"value": 10, "ok": True, "line": 1},
+            {"value": 999, "ok": False, "line": 2},
+            {"value": 12, "ok": True, "line": 3},
+            {"value": 9, "ok": True, "line": 4},
+            {"value": 11, "ok": True, "line": 5},
+            {"value": 8, "ok": True, "line": 6},
+        ])
+        self.assertEqual(summary["false_win_runs"], [5])
+        self.assertEqual(summary["compared"], 2)
+        self.assertAlmostEqual(summary["floor_pct"], 100.0 * (11.0 / 9.0 - 1.0), places=5)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = bench.main(["aa", "ledger.jsonl", "--name", "aa"])
+        self.assertEqual(code, 0)
+        self.assertIn("1 of 2", buf.getvalue())
+        self.assertNotIn("999", buf.getvalue())
+
+    def test_http_401_writes_auth_error_without_the_token(self):
+        self.set_env("BENCH_TEST_KEY", TOKEN)
+        state = State()
+        state.models_status = 401
+        server, _state = self.serve(state)
+        code, row, out, _path = self.run_bench(server.url, reps=1, api_key_env="BENCH_TEST_KEY")
+        self.assertEqual(code, 1)
+        self.assertIsNotNone(row)
+        self.assertFalse(row["ok"])
+        self.assertIn("AUTH", row["flags"])
+        self.assertIn("401", row["error"])
+        self.assertIn("api_key_env", row["error"])
+        self.assertIn("BENCH_TEST_KEY", row["error"])
+        self.assertNotIn(TOKEN, row["error"])
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn("not reachable", row["error"])
+        denied = State()
+        denied.models_status = 403
+        denied_server, _denied = self.serve(denied)
+        code, row, out, _path = self.run_bench(denied_server.url, reps=1, api_key_env="BENCH_TEST_KEY")
+        self.assertEqual(code, 1)
+        self.assertIn("403", row["error"])
+        self.assertIn("api_key_env", row["error"])
+        self.assertNotIn(TOKEN, row["error"])
+        self.assertNotIn(TOKEN, out)
+
+    def test_whitespace_and_control_api_keys_are_rejected(self):
+        self.set_env("BENCH_BLANK_KEY", "   \t")
+        with self.assertRaises(SystemExit) as blank:
+            bench.Server({"model": "m", "base_url": "http://127.0.0.1:9", "api_key_env": "BENCH_BLANK_KEY"})
+        self.assertIn("BENCH_BLANK_KEY", str(blank.exception))
+        self.assertIn("not a usable token", str(blank.exception))
+        self.assertNotIn("Bearer", str(blank.exception))
+        secret = "super-secret-value\r\nX-Injected: 1"
+        self.set_env("BENCH_CRLF_KEY", secret)
+        with self.assertRaises(SystemExit) as crlf:
+            bench.Server({"model": "m", "base_url": "http://127.0.0.1:9", "api_key_env": "BENCH_CRLF_KEY"})
+        message = str(crlf.exception)
+        self.assertIn("BENCH_CRLF_KEY", message)
+        self.assertNotIn("super-secret-value", message)
+        self.assertNotIn("X-Injected", message)
+
+    def test_cross_host_redirect_strips_authorization(self):
+        self.set_env("BENCH_TEST_KEY", TOKEN)
+        origin = State()
+        upstream = State()
+        upstream_server, upstream = self.serve(upstream)
+        origin.redirect_to = upstream_server.url + "/v1/chat/completions"
+        origin_server, origin = self.serve(origin)
+        bench.Server({
+            "model": "m",
+            "base_url": origin_server.url,
+            "api_key_env": "BENCH_TEST_KEY",
+        }).chat("Say hello.", 16)
+        self.assertTrue(origin.seen)
+        self.assertEqual(origin.seen[0]["authorization"], "Bearer " + TOKEN)
+        self.assertTrue(upstream.seen)
+        self.assertIsNone(upstream.seen[0]["authorization"])
+
+    def test_tokenize_zero_count_is_a_miss_and_far_counts_are_unconverged(self):
+        state = State()
+        state.tokenize = "zero-content"
+        server, state = self.serve(state)
+        _prompt, _codes, info = bench.sized_document(
+            bench.Server({"model": "m", "base_url": server.url}), 200, seed=3)
+        self.assertEqual(info["source"], "tokenize")
+        self.assertGreater(info["tokenizer_tokens"], 0)
+        self.assertLessEqual(abs(info["tokenizer_tokens"] - 200), 20)
+        bodies = [item["body"] for item in state.seen if item["path"] in ("/tokenize", "/v1/tokenize")]
+        self.assertTrue(any("content" in body and "messages" not in body and "prompt" not in body for body in bodies))
+        self.assertTrue(any(body.get("messages") or "prompt" in body for body in bodies))
+        stuck = State()
+        stuck.tokenize = "stuck"
+        stuck_server, _stuck = self.serve(stuck)
+        _prompt, _codes, far = bench.sized_document(
+            bench.Server({"model": "m", "base_url": stuck_server.url}), 500, seed=9)
+        self.assertEqual(far["source"], "tokenize-unconverged")
+        self.assertEqual(far["tokenizer_tokens"], 1)
+
+    def test_tokenize_401_is_auth_failure_not_unavailable(self):
+        self.set_env("BENCH_TEST_KEY", TOKEN)
+        state = State()
+        state.tokenize = "unauthorized"
+        server, _state = self.serve(state)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            _prompt, _codes, info = bench.sized_document(
+                bench.Server({
+                    "model": "m",
+                    "base_url": server.url,
+                    "api_key_env": "BENCH_TEST_KEY",
+                }),
+                120,
+                seed=2,
+            )
+        text = buf.getvalue()
+        self.assertEqual(info["source"], "estimate")
+        self.assertIn("401", text)
+        self.assertIn("api_key_env", text)
+        self.assertIn("BENCH_TEST_KEY", text)
+        self.assertNotIn("unavailable", text)
+        self.assertNotIn(TOKEN, text)
+
+    def test_extra_body_cannot_override_budget_or_usage_streaming(self):
+        server, state = self.serve()
+        bench.Server({
+            "model": "m",
+            "base_url": server.url,
+            "extra_body": {
+                "max_tokens": 1,
+                "stream": False,
+                "stream_options": {"include_usage": False, "continuous_usage_stats": True},
+                "temperature": 0.2,
+            },
+        }).chat("Say hello.", 512)
+        body = state.seen[-1]["body"]
+        self.assertEqual(body["max_tokens"], 512)
+        self.assertIs(body["stream"], True)
+        self.assertEqual(body["stream_options"], {"include_usage": True, "continuous_usage_stats": True})
+
+    def test_sse_usage_chunks_keep_cached_tokens_and_rate(self):
+        self.assertEqual(bench.cached_tokens_from({"cache_read_input_tokens": 12}), 12)
+        self.assertEqual(bench.cached_tokens_from({"prompt_cache_hit_tokens": 7}), 7)
+        self.assertIsNone(bench.cached_tokens_from({"cached_tokens": -5}))
+        self.assertEqual(
+            bench.cached_tokens_from({"cached_tokens": -5, "cache_read_input_tokens": 4}), 4)
+        merged = bench._merge_usage(
+            {"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 30}},
+            {"prompt_tokens": 40, "completion_tokens": 8},
+        )
+        self.assertEqual(bench.cached_tokens_from(merged), 30)
+        state = State()
+        state.measured = [good_spec(
+            prompt_tokens=40,
+            completion_tokens=8,
+            usage_chunks=[
+                {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 1,
+                    "prompt_tokens_details": {"cached_tokens": 30},
+                },
+                {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48},
+            ],
+        )]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 0, row)
+        self.assertEqual(row["c1_samples"][0]["cached_tokens"], 30)
+        self.assertEqual(row["c1_cached_tokens"], [30])
+        self.assertEqual(row["cached_tokens"], 30)
+        self.assertEqual(row["cached_token_rate"], round(30 / 40.0, 4))
+
+    def test_show_prints_full_cached_tokens_header(self):
+        with open("ledger.jsonl", "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "name": "shown",
+                "ok": True,
+                "c1_decode": 12.5,
+                "cached_tokens": 30,
+                "flags": [],
+            }) + "\n")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            bench.show("ledger.jsonl")
+        self.assertIn("cached_tokens", buf.getvalue())
+
+    def test_memwatch_ignores_nonzero_probe_exit(self):
+        failed = bench.MemWatch({
+            "probe": [sys.executable, "-c", "print(5000000); raise SystemExit(1)"],
+            "interval_s": 0.02,
+            "cap_gib": 64,
+        }, lambda: None)
+        failed.start()
+        time.sleep(0.2)
+        failed.stop.set()
+        failed.join(timeout=2)
+        self.assertEqual(failed.peak, 0)
+        ok = bench.MemWatch({
+            "probe": [sys.executable, "-c", "print(4096)"],
+            "interval_s": 0.02,
+            "cap_gib": 64,
+        }, lambda: None)
+        ok.start()
+        time.sleep(0.2)
+        ok.stop.set()
+        ok.join(timeout=2)
+        self.assertEqual(ok.peak, 4096)
+
+    def test_long_uses_config_temperature(self):
+        state = State()
+        state.tokenize = "missing"
+        state.measured = [good_spec()]
+        server, state = self.serve(state)
+        code, _row, _out, _path = self.run_bench(
+            server.url, reps=1, extra_argv=["--long", "32"], temperature=0.7, prefill_lengths=[])
+        self.assertEqual(code, 0, _row)
+        long_calls = [item["body"] for item in state.seen if item["body"] and item["body"].get("max_tokens") == 256]
+        self.assertEqual(len(long_calls), 1)
+        self.assertEqual(long_calls[0]["temperature"], 0.7)
+        bare = State()
+        bare.tokenize = "missing"
+        bare.measured = [good_spec()]
+        bare_server, bare = self.serve(bare)
+        path = os.path.join(self.tmp.name, "notemp.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({
+                "name": "unit",
+                "base_url": bare_server.url,
+                "model": "m",
+                "concurrency": 1,
+                "prefill_lengths": [],
+            }, handle)
+        with redirect_stdout(io.StringIO()):
+            code = bench.main(["run", path, "--reps", "1", "--skip-cN", "--long", "32"])
+        self.assertEqual(code, 0)
+        long_calls = [item["body"] for item in bare.seen if item["body"] and item["body"].get("max_tokens") == 256]
+        self.assertEqual(len(long_calls), 1)
+        self.assertEqual(long_calls[0]["temperature"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
