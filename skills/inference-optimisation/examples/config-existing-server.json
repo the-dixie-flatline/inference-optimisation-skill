@@ -1,8 +1,15 @@
 {
-  "name": "llamacpp-baseline",
-  "base_url": "http://127.0.0.1:8080",
-  "model": "default",
-  "concurrency": 2,
+  "name": "omlx-baseline",
+  "base_url": "http://127.0.0.1:8090",
+  "model": "inkling-2-mini-unbound",
+  "concurrency": 1,
   "prefill_lengths": [4096, 16384],
-  "temperature": 0.6
+  "temperature": 0.6,
+  "api_key_env": "OMLX_API_KEY",
+  "require_ac": true,
+  "memory": {
+    "cap_gib": 90,
+    "probe": ["bash", "skills/inference-optimisation/scripts/mem.sh", "omlx-server", "auto"],
+    "interval_s": 3
+  }
 }
