@@ -54,18 +54,22 @@ fails the run when any `prefill_*_cached_tokens` is greater than 0. On Darwin,
 `memory.telemetry` true also records `mem_metal_gib`, `swap_delta_mib`, and
 `swap_peak_delta_mib`. Those are not added to `mem_peak_gib`. `cap_gib` compares the RSS probe only.
 
-`reasoning_effort` is `off`, `none`, `low`, `high`, `xhigh`, or a finite number in
-[0, 0.99]. It is copied into `chat_template_kwargs` unchanged. The string `off` stays
-`off`: Qwen4 turns thinking off on that string, while a numeric `0.0` is a different
-request and can still think. Inkling `none`, `off`, and `0.0` still emit reasoning.
-The string `high` is sent as `high`. On Inkling the template maps that string to 0.9,
-and a float `0.9` is that same think level sent as a number.
+`reasoning_effort` is `off`, `none`, `low`, `medium`, `high`, `xhigh`, `max`, or a
+finite number in [0, 0.99]. The value that remains after `extra_body` is checked
+again, including one that arrived only under `chat_template_kwargs`. `extra_body`
+wins: top-level `"off"` plus an extra `0.0` sends `0.0`. That is a different request.
+Qwen4 turns thinking off on the string `off`; a numeric `0.0` can still think.
+Inkling `none`, `off`, and `0.0` still emit reasoning. The string `high` and the
+float `0.9` are sent as different JSON values. Unbound's template maps the string
+`high` to 0.9; a short smoke did not show those two calls as the same sample.
 
-`mtp_enabled` and `mtp_depth` are ledger labels. The harness does not PUT oMLX admin
-settings. Ledger `omlx_knob` is the setting name `mtp_fixed_depth` (`omlx_knob_kind`
-`setting-name`). Unset depth is adaptive (`mtp_fixed_depth` null, `mtp_mode` `adaptive`).
-A configured `mtp_depth` is `mtp_mode` `fixed-label` with `admin_put` false until an
-explicit driver PUTs `mtp_fixed_depth`.
+`mtp_enabled` and `mtp_depth` are ledger labels. `omlx_knob` is the setting name
+`mtp_fixed_depth` (`omlx_knob_kind` `setting-name`). The integer stays under
+`mtp_depth` with `depth_source` `config`. The ledger does not write `mtp_fixed_depth`.
+`mtp_mode` is `unknown`: the harness does not GET admin settings, so an omitted
+depth is not recorded as adaptive and a configured depth is not recorded as fixed.
+The harness does not PUT admin settings either. On oMLX, null `mtp_fixed_depth` is
+adaptive and an integer is fixed drafts; that is the server setting, not this ledger.
 
 Measurements (token counts come from the server's usage stats, never from streamed chunks):
   startup_s, ttft_short_ms, c1_decode (median of accepted --reps samples), c1_all, c1_samples,
@@ -247,7 +251,7 @@ def token_count_from_payload(payload):
 
 
 _SAMPLER_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty")
-_EFFORTS = ("off", "none", "low", "high", "xhigh")
+_EFFORTS = ("off", "none", "low", "medium", "high", "xhigh", "max")
 _EFFORT_MIN = 0.0
 _EFFORT_MAX = 0.99  # Unbound's closed interval; xhigh and max on that template are 0.99
 _RATE_FIELDS = ("mtp_acceptance_rate", "acceptance_rate", "spec_accept_rate")
@@ -290,17 +294,17 @@ def _sampler_value(cfg, name):
 
 def _effort_error(value):
     return (
-        "reasoning_effort must be off, none, low, high, xhigh, "
+        "reasoning_effort must be off, none, low, medium, high, xhigh, max, "
         "or a number in [0, 0.99], got %r" % (value,))
 
 
 def _reasoning_effort(value):
     """Pass a chat-template effort through with no off/0.0 coercion.
 
-    Strings stay ``off``, ``none``, ``low``, ``high``, or ``xhigh``. A finite
-    int or float in ``[0.0, 0.99]`` is returned unchanged. ``off`` is not
-    rewritten to ``0`` or ``none``: Qwen4 disables thinking on the string
-    ``off``, and a numeric ``0.0`` is a different request.
+    Strings stay ``off``, ``none``, ``low``, ``medium``, ``high``, ``xhigh``,
+    or ``max``. A finite int or float in ``[0.0, 0.99]`` is returned unchanged.
+    ``off`` is not rewritten to ``0`` or ``none``: Qwen4 disables thinking on
+    the string ``off``, and a numeric ``0.0`` is a different request.
     """
     if isinstance(value, str):
         if value in _EFFORTS:
@@ -313,15 +317,30 @@ def _reasoning_effort(value):
     return value
 
 
+def _checked_effort_container(container):
+    """Copy `container` and validate `reasoning_effort` when that key is present."""
+    if not isinstance(container, dict) or "reasoning_effort" not in container:
+        return container
+    checked = dict(container)
+    value = checked["reasoning_effort"]
+    if value is None:
+        raise ValueError(_effort_error(value))
+    checked["reasoning_effort"] = _reasoning_effort(value)
+    return checked
+
+
 def chat_request_body(cfg, prompt, max_tokens, temperature=None):
     """JSON body for one chat completion.
 
     Named sampler and thinking fields are applied first. `extra_body` recursively
     deep-merges on top and wins on keys it sets, including nested dicts inside
     `chat_template_kwargs`. A nested dict keeps sibling keys the extra object
-    does not mention. `max_tokens`, `stream`, and `stream_options.include_usage`
-    are forced after that merge. When `temperature` is not None it is applied
-    last, so prefill stays at 0.0 and `--long` stays on the config temperature.
+    does not mention. The `reasoning_effort` that survives that merge is checked
+    with the same accept list as the top-level key, so an override of `"off"`
+    by `0.0` is sent as `0.0` and an illegal override raises. `max_tokens`,
+    `stream`, and `stream_options.include_usage` are forced after that merge.
+    When `temperature` is not None it is applied last, so prefill stays at 0.0
+    and `--long` stays on the config temperature.
     """
     if not isinstance(cfg, dict):
         raise ValueError("config must be an object")
@@ -359,6 +378,11 @@ def chat_request_body(cfg, prompt, max_tokens, temperature=None):
         raise ValueError("extra_body must be an object, got %r" % (extra,))
     if isinstance(extra, dict) and extra:
         body = _deep_merge(body, extra)
+    if "reasoning_effort" in body:
+        body = _checked_effort_container(body)
+    template = body.get("chat_template_kwargs")
+    if isinstance(template, dict) and "reasoning_effort" in template:
+        body["chat_template_kwargs"] = _checked_effort_container(template)
     if temperature is not None:
         body["temperature"] = temperature
     body["max_tokens"] = max_tokens
@@ -454,14 +478,14 @@ def _sampler_from_body(body):
 
 
 def _mtp_record(cfg):
-    """Ledger labels only. Does not PUT oMLX admin settings.
+    """Config labels only. Does not read or write oMLX admin settings.
 
-    ``omlx_knob`` is the setting name ``mtp_fixed_depth``, and
-    ``omlx_knob_kind`` is ``setting-name``. ``mtp_fixed_depth`` null means
-    adaptive (the depth key was unset). A configured ``mtp_depth`` is copied
-    into ``mtp_fixed_depth`` as ``mtp_mode`` ``fixed-label`` with
-    ``depth_source`` ``config``. ``admin_put`` is false: this function does
-    not call the admin settings API.
+    ``omlx_knob`` is the setting name ``mtp_fixed_depth`` (``omlx_knob_kind``
+    ``setting-name``). A configured ``mtp_depth`` stays under ``mtp_depth``
+    with ``depth_source`` ``config``. This does not copy that integer into
+    the live key ``mtp_fixed_depth``. ``mtp_mode`` is ``unknown`` because the
+    harness does not GET settings: omitted depth is not adaptive, and a
+    configured depth is not a fixed server setting.
     """
     record = {}
     if "mtp_enabled" in cfg and cfg["mtp_enabled"] is not None:
@@ -471,18 +495,14 @@ def _mtp_record(cfg):
         if depth is None or depth < 0:
             raise ValueError("mtp_depth must be an integer >= 0, got %r" % (cfg["mtp_depth"],))
         record["mtp_depth"] = depth
-        record["mtp_fixed_depth"] = depth
-        record["mtp_mode"] = "fixed-label"
         record["depth_source"] = "config"
     elif record:
-        record["mtp_fixed_depth"] = None
-        record["mtp_mode"] = "adaptive"
         record["depth_source"] = "unset"
     if not record:
         return None
+    record["mtp_mode"] = "unknown"
     record["omlx_knob"] = "mtp_fixed_depth"
     record["omlx_knob_kind"] = "setting-name"
-    record["admin_put"] = False
     return record
 
 
