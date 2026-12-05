@@ -1071,6 +1071,8 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(forced["temperature"], 0.0)
         with self.assertRaisesRegex(ValueError, "reasoning_effort"):
             bench.chat_request_body({"model": "m", "reasoning_effort": "max"}, "hi", 8)
+        with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+            bench.chat_request_body({"model": "m", "reasoning_effort": "medium"}, "hi", 8)
         with self.assertRaisesRegex(ValueError, "top_p"):
             bench.chat_request_body({"model": "m", "top_p": 0}, "hi", 8)
 
@@ -1125,10 +1127,17 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(row["mtp"]["mtp_enabled"], True)
         self.assertEqual(row["mtp"]["mtp_depth"], 3)
         self.assertEqual(row["mtp"]["omlx_knob"], "mtp_fixed_depth")
+        self.assertEqual(row["mtp"]["omlx_knob_kind"], "setting-name")
+        self.assertEqual(row["mtp"]["mtp_fixed_depth"], 3)
+        self.assertEqual(row["mtp"]["mtp_mode"], "fixed-label")
+        self.assertEqual(row["mtp"]["depth_source"], "config")
+        self.assertIs(row["mtp"]["admin_put"], False)
         plain = self.run_bench(server.url, reps=1)[1]
         self.assertEqual(plain["sampler"], {"temperature": 0})
         self.assertNotIn("mtp", plain)
-        self.assertEqual(bench._mtp_record({"mtp_enabled": True, "mtp_depth": 3.0})["mtp_depth"], 3)
+        labeled = bench._mtp_record({"mtp_enabled": True, "mtp_depth": 3.0})
+        self.assertEqual(labeled["mtp_depth"], 3)
+        self.assertIs(labeled["admin_put"], False)
 
         dumped = bench.measure_sample(
             1.0, 1.0, 1.2, "abcd" * 4, {"completion_tokens": 12, "prompt_tokens": 4,
@@ -1567,6 +1576,95 @@ class BenchTests(unittest.TestCase):
         self.assertIn("dropped from the median", text)
         self.assertIn("a run is not ok while any c1 rep carries either flag", text)
 
+    def test_reasoning_effort_accepts_unbound_numbers_and_none(self):
+        off = bench.chat_request_body({"model": "m", "reasoning_effort": "off"}, "hi", 8)
+        self.assertEqual(off["chat_template_kwargs"]["reasoning_effort"], "off")
+        self.assertIsInstance(off["chat_template_kwargs"]["reasoning_effort"], str)
+        none = bench.chat_request_body({"model": "m", "reasoning_effort": "none"}, "hi", 8)
+        self.assertEqual(none["chat_template_kwargs"]["reasoning_effort"], "none")
+        zero = bench.chat_request_body({"model": "m", "reasoning_effort": 0}, "hi", 8)
+        self.assertEqual(zero["chat_template_kwargs"]["reasoning_effort"], 0)
+        self.assertIsInstance(zero["chat_template_kwargs"]["reasoning_effort"], int)
+        zero_f = bench.chat_request_body({"model": "m", "reasoning_effort": 0.0}, "hi", 8)
+        self.assertEqual(zero_f["chat_template_kwargs"]["reasoning_effort"], 0.0)
+        self.assertIsInstance(zero_f["chat_template_kwargs"]["reasoning_effort"], float)
+        high = bench.chat_request_body({"model": "m", "reasoning_effort": 0.9}, "hi", 8)
+        self.assertEqual(high["chat_template_kwargs"]["reasoning_effort"], 0.9)
+        self.assertEqual(
+            bench.chat_request_body({"model": "m", "reasoning_effort": 0.99}, "hi", 8)
+            ["chat_template_kwargs"]["reasoning_effort"],
+            0.99,
+        )
+        self.assertEqual(bench._sampler_from_body(high)["reasoning_effort"], 0.9)
+        self.assertEqual(bench._sampler_from_body(off)["reasoning_effort"], "off")
+        for rejected in ("banana", "minimal", "max", "", 1, 1.0, -0.01, True, False, float("nan")):
+            with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+                bench.chat_request_body({"model": "m", "reasoning_effort": rejected}, "hi", 8)
+        qwen = bench.chat_request_body({
+            "model": "m",
+            "reasoning_effort": "off",
+            "chat_template_kwargs": {"enable_thinking": False},
+            "mtp_enabled": False,
+            "mtp_depth": 1,
+        }, "hi", 8)
+        self.assertEqual(qwen["chat_template_kwargs"]["reasoning_effort"], "off")
+        self.assertIs(qwen["chat_template_kwargs"]["enable_thinking"], False)
+        self.assertNotIn("mtp_enabled", qwen)
+        self.assertNotIn("mtp_depth", qwen)
+        self.assertNotIn("mtp_fixed_depth", qwen)
+
+    def test_mtp_ledger_names_the_setting_and_does_not_apply_it(self):
+        adaptive = bench._mtp_record({"mtp_enabled": True})
+        self.assertEqual(adaptive["omlx_knob"], "mtp_fixed_depth")
+        self.assertEqual(adaptive["omlx_knob_kind"], "setting-name")
+        self.assertIsNone(adaptive["mtp_fixed_depth"])
+        self.assertEqual(adaptive["mtp_mode"], "adaptive")
+        self.assertEqual(adaptive["depth_source"], "unset")
+        self.assertIs(adaptive["admin_put"], False)
+        self.assertNotIn("mtp_depth", adaptive)
+        fixed = bench._mtp_record({"mtp_enabled": True, "mtp_depth": 1})
+        self.assertEqual(fixed["mtp_depth"], 1)
+        self.assertEqual(fixed["mtp_fixed_depth"], 1)
+        self.assertEqual(fixed["mtp_mode"], "fixed-label")
+        self.assertEqual(fixed["depth_source"], "config")
+        self.assertIs(fixed["admin_put"], False)
+        self.assertIs(bench._mtp_record({"mtp_enabled": False, "mtp_depth": None})["mtp_fixed_depth"], None)
+        self.assertIsNone(bench._mtp_record({}))
+        self.assertIsNone(bench._mtp_record({"mtp_depth": None}))
+        with self.assertRaisesRegex(ValueError, "mtp_depth"):
+            bench._mtp_record({"mtp_depth": -1})
+        body = bench.chat_request_body({"model": "m", "mtp_enabled": True, "mtp_depth": 2}, "hi", 8)
+        self.assertNotIn("mtp_enabled", body)
+        self.assertNotIn("mtp_depth", body)
+        self.assertNotIn("mtp_fixed_depth", body)
+
+    def test_thinking_truncated_still_fails_at_numeric_zero(self):
+        state = State()
+        state.measured = [good_spec(
+            content="",
+            reasoning="still thinking about the lighthouse",
+            reasoning_events=4,
+            completion_tokens=8,
+            finish_reason="length",
+            gap_s=0.4,
+            content_events=1,
+        )]
+        server, state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1, reasoning_effort=0.0)
+        self.assertEqual(code, 1, row)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["c1_all"], [])
+        sample = row["c1_samples"][0]
+        self.assertTrue(sample["thinking_truncated"])
+        self.assertIn("thinking_truncated", sample["flags"])
+        self.assertIsNone(sample["decode"])
+        self.assertEqual(row["sampler"]["reasoning_effort"], 0.0)
+        chats = [item["body"] for item in state.seen if item["path"] == "/v1/chat/completions"]
+        self.assertTrue(chats)
+        for body in chats:
+            self.assertEqual(body["chat_template_kwargs"]["reasoning_effort"], 0.0)
+            self.assertNotIn("mtp_fixed_depth", body)
+
     def test_qwen_examples_record_the_effective_sampler(self):
         examples = os.path.join(ROOT, "skills", "inference-optimisation", "examples")
         for name in ("config-qwen4-omlx.json", "config-qwen4-mlx-vlm.json"):
@@ -1584,6 +1682,36 @@ class BenchTests(unittest.TestCase):
             self.assertIs(body["stream_options"]["include_usage"], True)
             long_body = bench.chat_request_body(cfg, "hi", 256, temperature=cfg.get("temperature", 0.0))
             self.assertEqual(long_body["temperature"], cfg["temperature"])
+            self.assertNotIn("mtp_fixed_depth", body)
+
+    def test_inkling_example_labels_adaptive_mtp_and_sends_0_9(self):
+        path = os.path.join(
+            ROOT, "skills", "inference-optimisation", "examples", "config-inkling-unbound.json")
+        with open(path, encoding="utf-8") as handle:
+            cfg = json.load(handle)
+        self.assertEqual(cfg["reasoning_effort"], 0.9)
+        self.assertNotIn("mtp_depth", cfg)
+        self.assertIs(cfg["mtp_enabled"], True)
+        self.assertNotIn("stop", cfg)
+        body = bench.chat_request_body(cfg, "hi", 16)
+        self.assertEqual(body["chat_template_kwargs"]["reasoning_effort"], 0.9)
+        self.assertEqual(body["temperature"], 0.6)
+        self.assertEqual(body["top_p"], 1.0)
+        self.assertNotIn("mtp_enabled", body)
+        self.assertNotIn("mtp_fixed_depth", body)
+        record = bench._mtp_record(cfg)
+        self.assertEqual(record["omlx_knob"], "mtp_fixed_depth")
+        self.assertEqual(record["omlx_knob_kind"], "setting-name")
+        self.assertIsNone(record["mtp_fixed_depth"])
+        self.assertEqual(record["mtp_mode"], "adaptive")
+        self.assertEqual(record["depth_source"], "unset")
+        self.assertIs(record["admin_put"], False)
+        gotchas = os.path.join(ROOT, "skills", "inference-optimisation", "references", "gotchas.md")
+        with open(gotchas, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("still think", text)
+        self.assertIn("stays a correct drop", text)
+        self.assertIn("setting name", text)
 
 
 if __name__ == "__main__":
