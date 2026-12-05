@@ -11,7 +11,7 @@ description: >
   a model server (vLLM, SGLang, llama.cpp, ExLlama/TabbyAPI, MLX, OMLX, TensorRT-LLM...),
   to find the maximum possible tok/s on a machine, or to publish a tuned recipe.
   Triggers: hill climb, tok/s, decode speed, prefill speed, MTP, EAGLE, draft model,
-  speculative decoding, KV cache, TTFT, startup time, theoretical maximum.
+  speculative decoding, KV cache, disk cache, TTFT, startup time, theoretical maximum.
 ---
 
 # Inference optimisation (hill-climbing a model server)
@@ -42,6 +42,8 @@ Detailed references, read when needed:
   - Memory cap.
   - Context length that must stay stable.
   - Which quality changes are allowed: lossless only, or labelled lossy trades such as int8 prefill.
+  - Disk budget, when a cache will spill to disk.
+- **Treat disk cache as its own budget.** The RAM cap does not cover it. Before you enable a disk or prefix cache, and before an unattended run when one is already on, check free disk. Estimate the working set as measured bytes per token × context × distinct prefixes you will keep. A shared prefix counts once. Measure that slope at the length you care about; a short context overstates it. If the estimate is a large share of free space, warn and wait. Reported free space can be purgeable or held by snapshots. A cap under the working set forces misses. Read the running engine's version and the cache knobs that version exposes, and decide from those. Do not reuse cache settings from memory. A smaller cache dtype that changes outputs is a labelled quality trade.
 - **Inventory the machine:**
   - accelerator, memory type and size, and whether memory is unified;
   - driver, engine version, model, quantization, current launch command;
@@ -100,7 +102,7 @@ Report progress as a percentage of the practical ceiling. If the user's target i
    - Each argument writes `runs-<name>-<utc>-<pid>-<pos>.log`. `queue.sh base cand base` keeps both controls. The queue exits non-zero if any arm fails.
    - Never use `pkill -f`/`pgrep -f` patterns that can match your own shell. On interrupt the queue sends `kill -TERM` to the bench process group.
    - Detach long queues with `nohup bash scripts/queue.sh … > queue.log 2>&1 < /dev/null & disown`. Stock macOS has no `setsid`, and `queue.sh` does not call it.
-5. **Enforce the memory cap with a watchdog.** When `memory.probe` is set, `bench.py` reads the probe's stdout as a byte count. Above `memory.cap_gib` it logs `MEMORY CAP EXCEEDED`, adds `MEM_CAP`, sets `ok` false, and exits non-zero. It runs the config's `stop` command only when that value is a non-empty argv. An absent key or an empty list does not run. It does not signal a server the config does not name.
+5. **Enforce the memory cap with a watchdog.** That cap is RAM. It does not limit disk. When `memory.probe` is set, `bench.py` reads the probe's stdout as a byte count. Above `memory.cap_gib` it logs `MEMORY CAP EXCEEDED`, adds `MEM_CAP`, sets `ok` false, and exits non-zero. It runs the config's `stop` command only when that value is a non-empty argv. An absent key or an empty list does not run. It does not signal a server the config does not name.
    - `examples/config-existing-server.json` is an already-running external oMLX server: `memory.probe` is `mem.sh omlx-server auto`, `cap_gib` is set, and there is no `stop`. A `cap_gib` breach flags the run (`MEM_CAP`) and does not stop the server.
    - Add `stop` only when the harness should manage that server. Use an argv list that aborts, drains, then stops with a timeout, as in `examples/config-sglang-docker.json`. The same `stop` runs on a cap breach and before the next `launch`. Leave `stop` out when the server was already running and you did not start it.
    - On unified memory, GPU allocations do not show in cgroup counters or MemAvailable.
@@ -139,7 +141,7 @@ Cheapest first; see `references/levers.md` for evidence.
 5. **Concurrency and KV sizing:**
    - Set max running requests and the KV pool to N × context.
    - For hybrid SSM/GDN models, size the state slots. They, not KV, often cap concurrency.
-   - Explicitly enable prefix caching and read the per-phase lists: `c1_cached_tokens`, `c<N>_cached_tokens`, `prefill_<L>_cached_tokens`, and `long.cached_tokens`. The top-level `cached_tokens` is the sum of non-negative hits across the whole run, or absent when every sample omitted the field. A missing field is not stored as 0. Nested `prompt_tokens_details` wins when it has a non-negative count among `cached_tokens`, `cache_read_input_tokens`, and `prompt_cache_hit_tokens`; otherwise the same names at the top level count. A cold unique prompt should show 0, or an omitted field, on that phase. `cached_token_rate` is cached tokens divided by prompt tokens where both exist.
+   - Before a disk-backed cache, do the disk-budget check in section 0. Then enable prefix caching and read the per-phase lists: `c1_cached_tokens`, `c<N>_cached_tokens`, `prefill_<L>_cached_tokens`, and `long.cached_tokens`. The top-level `cached_tokens` is the sum of non-negative hits across the whole run, or absent when every sample omitted the field. A missing field is not stored as 0. Nested `prompt_tokens_details` wins when it has a non-negative count among `cached_tokens`, `cache_read_input_tokens`, and `prompt_cache_hit_tokens`; otherwise the same names at the top level count. A cold unique prompt should show 0, or an omitted field, on that phase. `cached_token_rate` is cached tokens divided by prompt tokens where both exist.
 6. **Prefill:**
    - Tune chunk size; it trades throughput against decode stalls.
    - Use a faster attention library.
