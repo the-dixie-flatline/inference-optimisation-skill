@@ -136,3 +136,16 @@ The pruned draft head, about 8× fewer head bytes, was worth more than an extra 
 - **KV cache:** FP8 KV is 10,240 B/token, so 2.7 GB per 256K stream. Four full-length streams fit in about 11 GB under a 46 GiB cap.
 
 `examples/ceiling-ornith-b390.json` is the input for the printed table above. `layer_visit_multiplier` is omitted there, so it is 1, which is right for Ornith (it is not a looped model). The c1 no-draft cell at 4K is 68 in both upstream `fda968e` and this tree, which is why a c1-only check used to look right. The 83 tok/s row in the hand table uses accept 1.85. The JSON's 1-draft accept is 1.74, and the script prints 88 for that cell.
+
+## Qwen4-35B-A3B (QSA, not a dense KV line)
+
+`examples/ceiling-qwen4-35b-a3b.json` is a worked input, not a measured M4 Max ceiling. `bandwidth_gbs` 400 and `peak_tflops` 20 are placeholders. Replace them with a chained Metal copy and a measured GEMM before quoting tok/s. The printed rates are the arithmetic on those placeholders.
+
+What the file is encoding:
+
+- Active weights are the ~3B (`dense_gb` plus top-8 of 256 experts plus the LM head). The 35B total and the 20B PLE table are not that read. `ple_gb` is recorded and excluded from `dense_gb` and `experts_gb`. `count_ple_bytes: true` is an error.
+- `hc_count` 4 is gated residual streams. `layer_visit_multiplier` stays 1. Setting the multiplier equal to `hc_count` prints a warning and does not silently rewrite it.
+- Core KV is `10 × 2 × 2 × 256 × 2 = 20480` bytes/token, then `kv_cap_tokens` 2048. A longer context does not grow that core term. The uncapped "per 256K" line stays in the report so a dense model is unchanged; the cap line is extra.
+- The indexer (`compress_ratio` 4, 1 KV head, head dim 128, 4 query heads) adds a compressed cache that still grows with context, and a prefill term on `L / ratio`. `indexer_layers`, when set, is the layer count for that KV term and those FLOPs; otherwise both use `attn_layers`. Omit the four indexer keys and the prefill formula is the dense `L / 2` span.
+- GDN state `recurrent_state_gb` 0.06 is an architecture estimate (~60 MiB), not a measured allocation. `routing` is `shared` for one conversation. Draft bytes are the MTP block, not a DSpark head.
+- DSpark is not Qwen4. DeepSeek DSA `index_cache_freq` is not QSA. The ceiling key is `kv_cap_tokens`. A checkpoint `indexer_budget` of 2048 is the same cap: `ceiling.py` uses it when `kv_cap_tokens` is omitted, and errors when both are set to different integers. Setting only `indexer_budget` does not leave the 256K step on dense KV. Report sizes are decimal GB (bytes / 1e9), the same unit as `bandwidth_gbs`. `lm_head_gb` in the Qwen example is 0.381 decimal GB (248320 × 2048 × 6 / 8 bytes), not the 0.356 GiB figure.

@@ -42,6 +42,9 @@ def _usage(spec):
     elif style == "both":
         usage["cached_tokens"] = spec.get("cached_top", 1)
         usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    details = spec.get("usage_details")
+    if isinstance(details, dict):
+        usage["completion_tokens_details"] = details
     return usage
 
 
@@ -140,6 +143,15 @@ def make_handler(state):
             usage = _usage(spec) if spec.get("usage", True) else None
             gap = spec.get("gap_s") or 0
             reason = spec.get("finish_reason", "length")
+            reasoning = spec.get("reasoning") or ""
+            if reasoning:
+                reasoning_parts = _split_content(reasoning, spec.get("reasoning_events") or 1)
+                rstep = (gap / float(len(reasoning_parts) - 1)) if len(reasoning_parts) > 1 and gap else 0
+                for index, part in enumerate(reasoning_parts):
+                    if index and rstep:
+                        time.sleep(rstep)
+                    field = spec.get("reasoning_field") or "reasoning_content"
+                    emit({"choices": [{"index": 0, "delta": {field: part}, "finish_reason": None}]})
             parts = _split_content(content, spec.get("content_events") or 1)
             step = (gap / float(len(parts) - 1)) if len(parts) > 1 and gap else 0
             for index, part in enumerate(parts):
@@ -854,6 +866,40 @@ class BenchTests(unittest.TestCase):
             {"prompt_tokens": 40, "completion_tokens": 8},
         )
         self.assertEqual(bench.cached_tokens_from(merged), 30)
+        thinned = bench._merge_usage(
+            {
+                "completion_tokens": 3,
+                "completion_tokens_details": {
+                    "reasoning_tokens": 3,
+                    "accepted_prediction_tokens": 2,
+                    "cached_tokens": 5,
+                },
+            },
+            {"completion_tokens": 12, "completion_tokens_details": {"cached_tokens": 5}},
+        )
+        self.assertEqual(thinned["completion_tokens_details"]["reasoning_tokens"], 3)
+        self.assertEqual(thinned["completion_tokens_details"]["accepted_prediction_tokens"], 2)
+        self.assertEqual(thinned["completion_tokens_details"]["cached_tokens"], 5)
+        nulled = bench._merge_usage(
+            {
+                "completion_tokens": 3,
+                "completion_tokens_details": {"reasoning_tokens": 3, "mtp_accepted_length": 4},
+                "prompt_tokens_details": {"cached_tokens": 30},
+            },
+            {
+                "completion_tokens": 12,
+                "completion_tokens_details": {"reasoning_tokens": None},
+                "prompt_tokens_details": {"cached_tokens": None},
+            },
+        )
+        self.assertEqual(nulled["completion_tokens_details"]["reasoning_tokens"], 3)
+        self.assertEqual(nulled["completion_tokens_details"]["mtp_accepted_length"], 4)
+        self.assertEqual(nulled["prompt_tokens_details"]["cached_tokens"], 30)
+        zeroed = bench._merge_usage(
+            {"completion_tokens_details": {"reasoning_tokens": 3}},
+            {"completion_tokens_details": {"reasoning_tokens": 0}},
+        )
+        self.assertEqual(zeroed["completion_tokens_details"]["reasoning_tokens"], 0)
         state = State()
         state.measured = [good_spec(
             prompt_tokens=40,
@@ -888,6 +934,8 @@ class BenchTests(unittest.TestCase):
         with redirect_stdout(buf):
             bench.show("ledger.jsonl")
         self.assertIn("cached_tokens", buf.getvalue())
+        self.assertIn("mem_metal_gib", buf.getvalue())
+        self.assertIn("swap_delta_mib", buf.getvalue())
 
     def test_memwatch_ignores_nonzero_probe_exit(self):
         failed = bench.MemWatch({
@@ -941,6 +989,601 @@ class BenchTests(unittest.TestCase):
         long_calls = [item["body"] for item in bare.seen if item["body"] and item["body"].get("max_tokens") == 256]
         self.assertEqual(len(long_calls), 1)
         self.assertEqual(long_calls[0]["temperature"], 0.0)
+
+    def test_sampler_and_thinking_merge_without_clobbering_overrides(self):
+        body = bench.chat_request_body({
+            "model": "m",
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0,
+            "presence_penalty": 1.5,
+            "repetition_penalty": 1.0,
+            "reasoning_effort": "off",
+            "preserve_thinking": True,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "extra_body": {
+                "top_p": 0.5,
+                "max_tokens": 1,
+                "stream": False,
+                "temperature": 0.2,
+                "chat_template_kwargs": {"reasoning_effort": "high", "foo": 1},
+                "stream_options": {"include_usage": False, "continuous_usage_stats": True},
+            },
+        }, "hi", 512)
+        self.assertEqual(body["temperature"], 0.2)
+        self.assertEqual(body["top_p"], 0.5)
+        self.assertEqual(body["top_k"], 20)
+        self.assertEqual(body["min_p"], 0)
+        self.assertEqual(body["presence_penalty"], 1.5)
+        self.assertEqual(body["repetition_penalty"], 1.0)
+        self.assertEqual(body["max_tokens"], 512)
+        self.assertIs(body["stream"], True)
+        self.assertEqual(body["stream_options"]["include_usage"], True)
+        self.assertEqual(body["stream_options"]["continuous_usage_stats"], True)
+        self.assertEqual(body["chat_template_kwargs"], {
+            "enable_thinking": False,
+            "reasoning_effort": "high",
+            "preserve_thinking": True,
+            "foo": 1,
+        })
+        recorded = bench._sampler_from_body(body)
+        self.assertEqual(recorded["temperature"], 0.2)
+        self.assertEqual(recorded["top_p"], 0.5)
+        self.assertIs(recorded["enable_thinking"], False)
+        self.assertEqual(recorded["chat_template_kwargs"]["foo"], 1)
+        nested = bench.chat_request_body({
+            "model": "m",
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "reasoning_effort": "off",
+            "chat_template_kwargs": {"nested": {"x": 1, "y": 2}, "enable_thinking": False},
+            "extra_body": {
+                "temperature": 1.0,
+                "top_p": 0.1,
+                "chat_template_kwargs": {"reasoning_effort": "xhigh", "nested": {"x": 9}},
+            },
+        }, "hi", 16)
+        self.assertEqual(nested["temperature"], 1.0)
+        self.assertEqual(nested["top_p"], 0.1)
+        self.assertEqual(nested["chat_template_kwargs"]["nested"], {"x": 9, "y": 2})
+        self.assertEqual(nested["chat_template_kwargs"]["reasoning_effort"], "xhigh")
+        self.assertIs(nested["chat_template_kwargs"]["enable_thinking"], False)
+        nested_sampler = bench._sampler_from_body(nested)
+        self.assertEqual(nested_sampler["temperature"], 1.0)
+        self.assertEqual(nested_sampler["top_p"], 0.1)
+        self.assertEqual(nested_sampler["reasoning_effort"], "xhigh")
+        self.assertEqual(nested_sampler["chat_template_kwargs"]["nested"]["y"], 2)
+        long_body = bench.chat_request_body({
+            "model": "m",
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "extra_body": {"temperature": 1.0, "top_p": 0.1},
+        }, "hi", 256, temperature=0.7)
+        self.assertEqual(long_body["temperature"], 0.7)
+        self.assertEqual(bench._sampler_from_body(long_body)["temperature"], 0.7)
+        self.assertEqual(bench._sampler_from_body(long_body)["top_p"], 0.1)
+        forced = bench.chat_request_body({
+            "model": "m",
+            "temperature": 0.7,
+            "extra_body": {"temperature": 0.2},
+        }, "hi", 1, temperature=0.0)
+        self.assertEqual(forced["temperature"], 0.0)
+        with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+            bench.chat_request_body({"model": "m", "reasoning_effort": "max"}, "hi", 8)
+        with self.assertRaisesRegex(ValueError, "top_p"):
+            bench.chat_request_body({"model": "m", "top_p": 0}, "hi", 8)
+
+    def test_reasoning_split_truncation_and_multi_event_mtp(self):
+        state = State()
+        state.measured = [good_spec(
+            content="The answer is 4.",
+            reasoning="Count the sides of a square.",
+            reasoning_events=3,
+            content_events=2,
+            completion_tokens=12,
+            finish_reason="stop",
+            usage_details={
+                "reasoning_tokens": 7,
+                "content_tokens": 5,
+                "accepted_prediction_tokens": 8,
+                "rejected_prediction_tokens": 4,
+            },
+        )]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(
+            server.url, reps=1,
+            reasoning_effort="high",
+            preserve_thinking=True,
+            top_p=0.95,
+            top_k=20,
+            mtp_enabled=True,
+            mtp_depth=3,
+        )
+        self.assertEqual(code, 0, row)
+        sample = row["c1_samples"][0]
+        self.assertFalse(sample["coalesced"])
+        self.assertEqual(sample["content_events"], 5)
+        self.assertGreater(sample["reasoning_chars"], 0)
+        self.assertGreater(sample["content_chars"], 0)
+        self.assertEqual(sample["reasoning_tokens"], 7)
+        self.assertEqual(sample["content_tokens"], 5)
+        self.assertNotIn("mtp_accepted_length", sample)
+        self.assertEqual(sample["accepted_prediction_tokens"], 8)
+        self.assertEqual(sample["rejected_prediction_tokens"], 4)
+        self.assertEqual(sample["acceptance_rate"], round(8 / 12.0, 4))
+        self.assertNotIn("mtp_acceptance_rate", sample)
+        self.assertEqual(sample["decode_numerator"], "content")
+        self.assertEqual(sample["answer_events"], 2)
+        self.assertEqual(sample["reasoning_events"], 3)
+        self.assertFalse(sample["coalesced"])
+        self.assertFalse(sample["thinking_truncated"])
+        self.assertNotIn("COALESCED", sample["flags"])
+        self.assertEqual(row["sampler"]["reasoning_effort"], "high")
+        self.assertEqual(row["sampler"]["top_p"], 0.95)
+        self.assertEqual(row["sampler"]["temperature"], 0)
+        self.assertEqual(row["mtp"]["mtp_enabled"], True)
+        self.assertEqual(row["mtp"]["mtp_depth"], 3)
+        self.assertEqual(row["mtp"]["omlx_knob"], "mtp_fixed_depth")
+        plain = self.run_bench(server.url, reps=1)[1]
+        self.assertEqual(plain["sampler"], {"temperature": 0})
+        self.assertNotIn("mtp", plain)
+        self.assertEqual(bench._mtp_record({"mtp_enabled": True, "mtp_depth": 3.0})["mtp_depth"], 3)
+
+        dumped = bench.measure_sample(
+            1.0, 1.0, 1.2, "abcd" * 4, {"completion_tokens": 12, "prompt_tokens": 4,
+                                        "completion_tokens_details": {"accepted_prediction_tokens": 9}},
+            content_events=1, content_text="abcd" * 4, reasoning_text="", max_tokens=12)
+        self.assertTrue(dumped["coalesced"])
+        self.assertEqual(dumped["accepted_prediction_tokens"], 9)
+        self.assertNotIn("mtp_accepted_length", dumped)
+        self.assertNotIn("mtp_acceptance_rate", dumped)
+        self.assertNotIn("acceptance_rate", dumped)
+        self.assertIsNone(dumped["decode"])
+
+        truncated = State()
+        truncated.measured = [good_spec(
+            content="",
+            reasoning="still thinking about the lighthouse",
+            reasoning_events=4,
+            completion_tokens=8,
+            finish_reason="length",
+            gap_s=0.4,
+            content_events=1,
+        )]
+        truncated_server, _truncated = self.serve(truncated)
+        code, row, _out, _path = self.run_bench(truncated_server.url, reps=1)
+        self.assertEqual(code, 1, row)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["c1_all"], [])
+        sample = row["c1_samples"][0]
+        self.assertTrue(sample["thinking_truncated"])
+        self.assertEqual(sample["content_chars"], 0)
+        self.assertGreater(sample["reasoning_chars"], 0)
+        self.assertIn("thinking_truncated", sample["flags"])
+        self.assertNotIn("reasoning_tokens", sample)
+        self.assertNotIn("COALESCED", sample["flags"])
+        self.assertIsNone(sample["decode"])
+        self.assertEqual(sample["decode_numerator"], "none")
+
+    def test_fail_on_cached_prefill_is_opt_in(self):
+        state = State()
+        state.tokenize = "missing"
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1, prefill_lengths=[256])
+        self.assertEqual(code, 0, row)
+        self.assertEqual(row["prefill_256_cached_tokens"], 9)
+        self.assertNotIn("CACHED_PREFILL", row["flags"])
+        flagged = State()
+        flagged.tokenize = "missing"
+        flagged_server, _flagged = self.serve(flagged)
+        code, row, _out, _path = self.run_bench(
+            flagged_server.url, reps=1, prefill_lengths=[256],
+            extra_argv=["--fail-on-cached-prefill"])
+        self.assertEqual(code, 1, row)
+        self.assertIn("CACHED_PREFILL", row["flags"])
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["prefill_256_cached_tokens"], 9)
+        cold = State()
+        cold.tokenize = "missing"
+        cold.prefill = good_spec(completion_tokens=1, prompt_tokens=111, cached=0, gap_s=0, finish_reason="length")
+        cold_server, _cold = self.serve(cold)
+        code, row, _out, _path = self.run_bench(
+            cold_server.url, reps=1, prefill_lengths=[256], fail_on_cached_prefill=True)
+        self.assertEqual(code, 0, row)
+        self.assertEqual(row["prefill_256_cached_tokens"], 0)
+        self.assertNotIn("CACHED_PREFILL", row["flags"])
+
+    def test_metal_telemetry_is_not_added_to_rss_peak(self):
+        counter = os.path.join(self.tmp.name, "swap.txt")
+        with open(counter, "w", encoding="utf-8") as handle:
+            handle.write("0\n")
+        probe = [
+            sys.executable, "-c",
+            "path = %r\n"
+            "n = int(open(path).read() or '0')\n"
+            "open(path, 'w').write(str(n + 1))\n"
+            "print('rss_bytes=4096')\n"
+            "print('metal_in_use_bytes=2147483648')\n"
+            "print('swap_used_bytes=%%d' %% (1048576 * (n + 1)))\n"
+            "print('rss_plus_metal_bytes=9999999999')\n" % counter,
+        ]
+        watch = bench.MemWatch({
+            "cap_gib": 90,
+            "probe": [sys.executable, "-c", "print(1048576)"],
+            "interval_s": 0.02,
+            "telemetry_probe": probe,
+        }, lambda: None)
+        watch.start()
+        time.sleep(0.35)
+        watch.stop.set()
+        watch.join(timeout=2)
+        self.assertEqual(watch.peak, 1048576)
+        self.assertEqual(watch.metal_peak, 2147483648)
+        self.assertGreater(watch.swap_last, watch.swap_first)
+        res = {"ok": True}
+        with redirect_stdout(io.StringIO()):
+            bench.finish(res, [], watch)
+        self.assertEqual(res["mem_peak_gib"], round(1048576 / 2 ** 30, 2))
+        self.assertEqual(res["mem_metal_gib"], round(2147483648 / 2 ** 30, 2))
+        self.assertGreater(res["swap_delta_mib"], 0)
+        summed = round((1048576 + 2147483648) / 2 ** 30, 2)
+        self.assertNotEqual(res["mem_peak_gib"], summed)
+        self.assertNotEqual(res["mem_peak_gib"], res["mem_metal_gib"])
+
+    def test_invalid_sampler_fails_before_a_request(self):
+        server, state = self.serve()
+        code, row, _out, _path = self.run_bench(server.url, reps=1, reasoning_effort="banana")
+        self.assertEqual(code, 1, row)
+        self.assertFalse(row["ok"])
+        self.assertIn("REQ_FAIL", row["flags"])
+        self.assertIn("reasoning_effort", row["error"])
+        chats = [item for item in state.seen if item["path"] == "/v1/chat/completions"]
+        self.assertEqual(chats, [])
+
+    def test_zero_detail_does_not_mask_a_real_top_level_field(self):
+        sample = bench.measure_sample(
+            0.0, 1.0, 1.2, "hello",
+            {
+                "completion_tokens": 4,
+                "prompt_tokens": 2,
+                "completion_tokens_details": {
+                    "accepted_prediction_tokens": 0,
+                    "reasoning_tokens": 0,
+                },
+                "mtp_accepted_length": 5,
+                "reasoning_tokens": 9,
+            },
+            content_events=3,
+            content_text="hello",
+        )
+        self.assertEqual(sample["mtp_accepted_length"], 5)
+        self.assertEqual(sample["reasoning_tokens"], 9)
+        self.assertEqual(sample["accepted_prediction_tokens"], 0)
+        self.assertNotEqual(sample["mtp_accepted_length"], sample["accepted_prediction_tokens"])
+
+    def test_mixed_and_content_decode_stay_out_of_a_clean_median(self):
+        mixed = bench.measure_sample(
+            0.0, 1.0, 1.5, "thinkanswer",
+            {"completion_tokens": 8, "prompt_tokens": 4},
+            content_events=4,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.2,
+            t_reasoning=1.0,
+        )
+        self.assertTrue(mixed["mixed_decode"])
+        self.assertIsNone(mixed["decode"])
+        self.assertIsNotNone(mixed["raw_decode"])
+        flags, accepted = bench.assess_sample(mixed, bench.DEFAULT_MAX_TPS)
+        self.assertIn("MIXED_DECODE", flags)
+        self.assertIsNone(accepted)
+        split = bench.measure_sample(
+            0.0, 1.0, 1.5, "thinkanswer",
+            {
+                "completion_tokens": 12,
+                "prompt_tokens": 4,
+                "completion_tokens_details": {"content_tokens": 5, "reasoning_tokens": 7},
+            },
+            content_events=4,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.2,
+        )
+        self.assertEqual(split["decode_numerator"], "content")
+        self.assertAlmostEqual(split["decode"], 4 / 0.3)
+        self.assertFalse(split["mixed_decode"])
+        implied = bench.measure_sample(
+            0.0, 1.0, 1.5, "thinkanswer",
+            {
+                "completion_tokens": 12,
+                "prompt_tokens": 4,
+                "reasoning_tokens": 7,
+            },
+            content_events=4,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.2,
+        )
+        self.assertEqual(implied["decode_numerator"], "content")
+        self.assertAlmostEqual(implied["decode"], 4 / 0.3)
+
+    def test_reasoning_field_without_reasoning_content(self):
+        state = State()
+        state.measured = [good_spec(
+            content="done",
+            reasoning="thinking",
+            reasoning_field="reasoning",
+            reasoning_events=2,
+            content_events=2,
+            completion_tokens=6,
+            finish_reason="stop",
+            usage_details={"reasoning_tokens": 2, "content_tokens": 4},
+        )]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 0, row)
+        sample = row["c1_samples"][0]
+        self.assertGreater(sample["reasoning_chars"], 0)
+        self.assertGreater(sample["content_chars"], 0)
+        self.assertEqual(sample["decode_numerator"], "content")
+
+    def test_telemetry_argv_rewrite_and_swap_baseline(self):
+        self.assertEqual(
+            bench._rewrite_telemetry_argv(["mem.sh", "omlx-server", "auto"]),
+            ["mem.sh", "omlx-server", "telemetry"])
+        self.assertEqual(
+            bench._rewrite_telemetry_argv(["mem.sh", "omlx-server"]),
+            ["mem.sh", "omlx-server", "telemetry"])
+        self.assertEqual(
+            bench._rewrite_telemetry_argv(["mem.sh", "metal"]),
+            ["mem.sh", "metal", "telemetry"])
+        self.assertEqual(
+            bench._rewrite_telemetry_argv(["mem.sh", "omlx-server", "telemetry"]),
+            ["mem.sh", "omlx-server", "telemetry"])
+        self.assertEqual(
+            bench._rewrite_telemetry_argv(["bash", "mem.sh", "mlx_vlm", "auto"]),
+            ["bash", "mem.sh", "mlx_vlm", "telemetry"])
+        counter = os.path.join(self.tmp.name, "swap-down.txt")
+        with open(counter, "w", encoding="utf-8") as handle:
+            handle.write("0\n")
+        falling = [
+            sys.executable, "-c",
+            "path = %r\n"
+            "n = int(open(path).read() or '0')\n"
+            "open(path, 'w').write(str(n + 1))\n"
+            "print('rss_bytes=1')\n"
+            "print('metal_in_use_bytes=2')\n"
+            "print('swap_used_bytes=%%d' %% (1048576 * (5 if n == 0 else 2)))\n" % counter,
+        ]
+        watch = bench.MemWatch({
+            "cap_gib": 90,
+            "probe": [sys.executable, "-c", "print(100)"],
+            "interval_s": 0.02,
+            "telemetry_probe": falling,
+        }, lambda: None)
+        watch.start()
+        time.sleep(0.2)
+        watch.stop.set()
+        watch.join(timeout=2)
+        self.assertEqual(watch.swap_first, 5 * 1048576)
+        self.assertEqual(watch.swap_last, 2 * 1048576)
+        self.assertEqual(watch.swap_peak, 5 * 1048576)
+        res = {"ok": True}
+        with redirect_stdout(io.StringIO()):
+            bench.finish(res, [], watch)
+        self.assertEqual(res["swap_delta_mib"], -3.0)
+        self.assertEqual(res["swap_peak_delta_mib"], 0.0)
+        failed = bench.MemWatch({
+            "cap_gib": 90,
+            "probe": [sys.executable, "-c", "print(100)"],
+            "interval_s": 0.02,
+            "telemetry_probe": [sys.executable, "-c", "raise SystemExit(1)"],
+        }, lambda: None)
+        failed.start()
+        time.sleep(0.12)
+        failed.stop.set()
+        failed.join(timeout=2)
+        self.assertIsNone(failed.metal_peak)
+        self.assertEqual(failed.peak, 100)
+
+    def test_cached_prefill_ignores_missing_and_non_integral(self):
+        self.assertFalse(bench._cached_prefill_hit({
+            "prefill_256_cached_tokens": None,
+            "prefill_4096_cached_tokens": 0,
+            "c1_cached_tokens": [9],
+            "cached_tokens": 4,
+        }))
+        self.assertFalse(bench._cached_prefill_hit({"prefill_256_cached_tokens": "3"}))
+        self.assertFalse(bench._cached_prefill_hit({"prefill_256_cached_tokens": 1.5}))
+        self.assertTrue(bench._cached_prefill_hit({"prefill_256_cached_tokens": 1.0}))
+        self.assertTrue(bench._cached_prefill_hit({
+            "prefill_256_cached_tokens": None,
+            "prefill_4096_cached_tokens": 3,
+        }))
+        state = State()
+        state.tokenize = "missing"
+        state.prefill = good_spec(
+            completion_tokens=1, prompt_tokens=111, cached_style="omit",
+            gap_s=0, finish_reason="length")
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(
+            server.url, reps=1, prefill_lengths=[256, 512], fail_on_cached_prefill=True)
+        self.assertEqual(code, 0, row)
+        self.assertIsNone(row["prefill_256_cached_tokens"])
+        self.assertIsNone(row["prefill_512_cached_tokens"])
+        self.assertNotIn("CACHED_PREFILL", row["flags"])
+
+    def test_one_answer_chunk_after_reasoning_is_coalesced(self):
+        sample = bench.measure_sample(
+            0.0, 1.0, 10.02, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "completion_tokens_details": {"content_tokens": 30, "reasoning_tokens": 70},
+            },
+            content_events=21,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=10.0,
+            t_reasoning=1.0,
+            answer_events=1,
+            reasoning_events=20,
+        )
+        self.assertEqual(sample["decode_numerator"], "content")
+        self.assertTrue(sample["coalesced"])
+        self.assertIsNone(sample["decode"])
+        self.assertEqual(sample["answer_events"], 1)
+        flags, accepted = bench.assess_sample(sample, bench.DEFAULT_MAX_TPS)
+        self.assertIn("COALESCED", flags)
+        self.assertIsNone(accepted)
+        implied = bench.measure_sample(
+            0.0, 1.0, 10.02, "think answer",
+            {"completion_tokens": 100, "prompt_tokens": 4, "reasoning_tokens": 70},
+            content_events=21,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=10.0,
+            answer_events=1,
+            reasoning_events=20,
+        )
+        self.assertTrue(implied["coalesced"])
+        self.assertIsNone(implied["decode"])
+        paced = bench.measure_sample(
+            0.0, 1.0, 12.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "completion_tokens_details": {"content_tokens": 30, "reasoning_tokens": 70},
+            },
+            content_events=50,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=10.0,
+            answer_events=30,
+            reasoning_events=20,
+        )
+        self.assertFalse(paced["coalesced"])
+        self.assertAlmostEqual(paced["decode"], 29 / 2.0)
+        whole = bench.measure_sample(
+            0.0, 1.0, 1.2, "abcd" * 4,
+            {"completion_tokens": 12, "prompt_tokens": 4},
+            content_events=1,
+        )
+        self.assertTrue(whole["coalesced"])
+        self.assertIsNone(whole["decode"])
+        state = State()
+        state.measured = [good_spec(
+            content="The answer is forty two exactly here.",
+            reasoning="still thinking about the lighthouse",
+            reasoning_events=4,
+            content_events=1,
+            completion_tokens=100,
+            gap_s=0.3,
+            finish_reason="stop",
+            usage_details={"content_tokens": 30, "reasoning_tokens": 70},
+        )]
+        server, _state = self.serve(state)
+        code, row, _out, _path = self.run_bench(server.url, reps=1)
+        self.assertEqual(code, 1, row)
+        streamed = row["c1_samples"][0]
+        self.assertEqual(streamed["answer_events"], 1)
+        self.assertGreater(streamed["reasoning_events"], 1)
+        self.assertGreater(streamed["content_events"], 1)
+        self.assertTrue(streamed["coalesced"])
+        self.assertIn("COALESCED", streamed["flags"])
+        self.assertIsNone(streamed["decode"])
+        self.assertEqual(row["c1_all"], [])
+
+    def test_bogus_reasoning_split_is_mixed(self):
+        zero = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {"completion_tokens": 400, "prompt_tokens": 4, "reasoning_tokens": 0},
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertTrue(zero["mixed_decode"])
+        self.assertIsNone(zero["decode"])
+        self.assertEqual(zero["decode_numerator"], "mixed")
+        flags, accepted = bench.assess_sample(zero, bench.DEFAULT_MAX_TPS)
+        self.assertIn("MIXED_DECODE", flags)
+        self.assertIsNone(accepted)
+        equal = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "content_tokens": 100,
+                "reasoning_tokens": 70,
+            },
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertTrue(equal["mixed_decode"])
+        self.assertIsNone(equal["decode"])
+        over = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "completion_tokens_details": {"content_tokens": 80, "reasoning_tokens": 70},
+            },
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertTrue(over["mixed_decode"])
+        agreed = bench.measure_sample(
+            0.0, 1.0, 3.0, "think answer",
+            {
+                "completion_tokens": 100,
+                "prompt_tokens": 4,
+                "content_tokens": 30,
+                "reasoning_tokens": 70,
+            },
+            content_events=8,
+            content_text="answer",
+            reasoning_text="think",
+            t_content=1.0,
+            answer_events=4,
+        )
+        self.assertFalse(agreed["mixed_decode"])
+        self.assertEqual(agreed["decode_numerator"], "content")
+        self.assertAlmostEqual(agreed["decode"], 29 / 2.0)
+
+    def test_truncated_think_doc_matches_the_median_rule(self):
+        path = os.path.join(ROOT, "skills", "inference-optimisation", "references", "gotchas.md")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("does not by itself drop the sample", text)
+        self.assertIn("dropped from the median", text)
+        self.assertIn("a run is not ok while any c1 rep carries either flag", text)
+
+    def test_qwen_examples_record_the_effective_sampler(self):
+        examples = os.path.join(ROOT, "skills", "inference-optimisation", "examples")
+        for name in ("config-qwen4-omlx.json", "config-qwen4-mlx-vlm.json"):
+            with open(os.path.join(examples, name), encoding="utf-8") as handle:
+                cfg = json.load(handle)
+            body = bench.chat_request_body(cfg, "hi", 16)
+            recorded = bench._sampler_from_body(body)
+            self.assertIn("chat_template_kwargs", recorded)
+            self.assertEqual(recorded["reasoning_effort"], cfg["reasoning_effort"])
+            template = cfg.get("chat_template_kwargs") or {}
+            if "enable_thinking" in template:
+                self.assertIs(recorded["enable_thinking"], template["enable_thinking"])
+            self.assertEqual(body["max_tokens"], 16)
+            self.assertIs(body["stream"], True)
+            self.assertIs(body["stream_options"]["include_usage"], True)
+            long_body = bench.chat_request_body(cfg, "hi", 256, temperature=cfg.get("temperature", 0.0))
+            self.assertEqual(long_body["temperature"], cfg["temperature"])
 
 
 if __name__ == "__main__":

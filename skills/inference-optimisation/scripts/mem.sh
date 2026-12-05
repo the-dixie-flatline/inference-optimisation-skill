@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
 # Print the real memory footprint (bytes) of a model server, for bench.py's memory watchdog.
-#   mem.sh [--report] TARGET [auto|unified|metal]
-#   mem.sh [--report] --pid PID[,PID...] [auto|unified|metal]
+#   mem.sh [--report] TARGET [auto|unified|metal|telemetry]
+#   mem.sh [--report] --pid PID[,PID...] [auto|unified|metal|telemetry]
 #   mem.sh --to-bytes N [B|KiB|MiB|GiB]
 #
-# Default stdout is one integer (bytes) so bench.py can do int(stdout). A failed probe
-# prints "error" on stdout and exits non-zero, so that integer parse does not record 0.
-# --report prints key=value lines (human sizes look like "18.50 GiB").
+# Default stdout for auto, unified, and metal is one integer (bytes) so bench.py
+# can do int(stdout). A failed probe prints "error" on stdout and exits non-zero,
+# so that integer parse does not record 0. --report prints key=value lines
+# (human sizes look like "18.50 GiB"). telemetry is a separate opt-in stdout:
+# rss_bytes, metal_in_use_bytes, swap_used_bytes, and process_status, each on
+# its own line. It is not a sum, and it is not the watchdog integer. A process
+# miss keeps exit 0 so a Metal sample is not dropped; process_status=missing.
 #
 # Modes (Darwin). These are different measurements. Never add RSS to Metal.
-#   auto    Per-process RSS (ps). This is the footprint for a PID, --pid, or a
-#           process name. System-wide Metal is reported beside it and is not the cap.
-#   metal   System-wide GPU "In use system memory" from ioreg. Includes every Metal
-#           client (WindowServer, displays, other processes), not just the server.
-#   unified max(RSS, system Metal). Same warning: the system counter is not this
-#           process. Do not point a per-process memory cap at metal or unified.
+#   auto      Per-process RSS (ps). This is the footprint for a PID, --pid, or a
+#             process name. System-wide Metal is reported beside it and is not the cap.
+#   metal     System-wide GPU "In use system memory" from ioreg. Includes every Metal
+#             client (WindowServer, displays, other processes), not just the server.
+#   unified   max(RSS, system Metal). Same warning: the system counter is not this
+#             process. Do not point a per-process memory cap at metal or unified.
+#   telemetry rss_bytes, metal_in_use_bytes, and swap_used_bytes. Never added.
 # The target word "metal" selects that system counter. It is not a process name.
 # A named target that matches nothing in auto mode exits non-zero. It is not 0 bytes.
 # metal and unified print a warning: those totals include WindowServer and other clients.
@@ -22,7 +27,10 @@
 # Darwin tools:
 #   ioreg -r -d 1 -c IOAccelerator   (depth 1; max across nodes, not a sum)
 #   ps RSS. "inference" matches basenames omlx, omlx-server, llama-server,
-#   llama-cli, mlx_lm, vllm-mlx, vllm_mlx, plus python -m <module>.
+#   llama-cli, mlx_lm, mlx_vlm, vllm-mlx, vllm_mlx, plus python/Python -m
+#   <module>, a console script whose name starts with the pattern and a dot
+#   (mlx_vlm.server), and `uv`/`uvx` of those. `--with`, `--python`, `-p`, and
+#   `--from` take an argument and are not the server. python -c and mlx_lm stay out.
 #   sysctl -n iogpu.wired_limit_mb  (0 is the default policy, not a 0-byte cap)
 #   vm_stat pageouts/swapouts are cumulative since boot.
 #   sysctl -n vm.swapusage is the swap currently in use.
@@ -40,11 +48,12 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: mem.sh [--report] TARGET [auto|unified|metal]" >&2
-  echo "       mem.sh [--report] --pid PID[,PID...] [auto|unified|metal]" >&2
+  echo "usage: mem.sh [--report] TARGET [auto|unified|metal|telemetry]" >&2
+  echo "       mem.sh [--report] --pid PID[,PID...] [auto|unified|metal|telemetry]" >&2
   echo "       mem.sh --to-bytes N [B|KiB|MiB|GiB]" >&2
   echo "modes: auto = per-process RSS; metal = system-wide GPU in-use;" >&2
   echo "       unified = max(RSS, system Metal), which includes other Metal clients" >&2
+  echo "       telemetry = rss_bytes, metal_in_use_bytes, and swap_used_bytes, not added" >&2
   exit 2
 }
 
@@ -114,6 +123,7 @@ omlx
 llama-server
 llama-cli
 mlx_lm
+mlx_vlm
 vllm-mlx
 vllm_mlx'
 
@@ -220,19 +230,37 @@ read_swap_usage() {
   if ! command -v sysctl >/dev/null 2>&1; then
     return 0
   fi
-  raw=$(sysctl -n vm.swapusage 2>/dev/null || true)
+  raw=$(LC_ALL=C sysctl -n vm.swapusage 2>/dev/null || true)
   if [ -z "$raw" ]; then
     return 0
   fi
   bytes=$(printf '%s\n' "$raw" | awk '
     {
-      if (match($0, /used[[:space:]]*=[[:space:]]*[0-9.]+[KkMmGg]?/)) {
+      if (match($0, /used[[:space:]]*=[[:space:]]*[0-9][0-9.,]*[KkMmGg]?/)) {
         token = substr($0, RSTART, RLENGTH)
         sub(/^used[[:space:]]*=[[:space:]]*/, "", token)
         unit = ""
         if (token ~ /[A-Za-z]$/) {
           unit = substr(token, length(token), 1)
           token = substr(token, 1, length(token) - 1)
+        }
+        last_dot = 0
+        last_comma = 0
+        nchar = length(token)
+        for (i = 1; i <= nchar; i++) {
+          ch = substr(token, i, 1)
+          if (ch == ".") last_dot = i
+          else if (ch == ",") last_comma = i
+        }
+        if (last_dot && last_comma) {
+          if (last_comma > last_dot) {
+            gsub(/\./, "", token)
+            gsub(/,/, ".", token)
+          } else {
+            gsub(/,/, "", token)
+          }
+        } else if (last_comma) {
+          gsub(/,/, ".", token)
         }
         mult = 1
         if (unit == "K" || unit == "k") mult = 1024
@@ -317,7 +345,8 @@ rss_query() {
 # $1 is a newline-separated list of executable basenames (or python -m module names).
 # Sets rss_kb and rss_matches. Matches the basename, not a raw substring of the
 # command line. python/python3* also match their -m module (mlx_lm matches
-# mlx_lm.server; mlx does not match omlx-server or mlx_lm).
+# mlx_lm.server; mlx_vlm matches mlx_vlm.server; neither matches the other,
+# and a bare python command is not a pattern).
 # Not called from a command substitution: Bash 3.2 has no BASHPID.
 collect_rss_kb() {
   pat_list=$1
@@ -332,6 +361,18 @@ collect_rss_kb() {
   # Direct child, so a command line whose pid is this shell can be skipped.
   ps -ax -o pid=,rss=,command= >"$ps_file" 2>/dev/null || true
   parsed=$(awk -v skip1="$$" -v skip2="${PPID:-}" '
+    function base_of(path,    n, parts) {
+      n = split(path, parts, "/")
+      return parts[n]
+    }
+    function is_python(name) {
+      return tolower(name) ~ /^python([0-9].*)?$/
+    }
+    function name_hit(name, pat) {
+      if (name == pat) return 1
+      if (index(name, pat ".") == 1) return 1
+      return 0
+    }
     NR == FNR {
       if ($0 != "") pats[++npat] = $0
       next
@@ -344,10 +385,9 @@ collect_rss_kb() {
       sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]*/, "", cmd)
       ntok = split(cmd, tok, " ")
       argv0 = tok[1]
-      npart = split(argv0, parts, "/")
-      base = parts[npart]
+      base = base_of(argv0)
       mod = ""
-      if (base ~ /^python([0-9].*)?$/) {
+      if (is_python(base)) {
         for (i = 1; i <= ntok; i++) {
           if (tok[i] == "-m" && i < ntok) { mod = tok[i + 1]; break }
         }
@@ -355,8 +395,25 @@ collect_rss_kb() {
       hit = 0
       for (i = 1; i <= npat; i++) {
         pat = pats[i]
-        if (base == pat) hit = 1
-        else if (mod != "" && (mod == pat || index(mod, pat ".") == 1)) hit = 1
+        if (name_hit(base, pat)) hit = 1
+        else if (mod != "" && name_hit(mod, pat)) hit = 1
+        else if (tolower(base) == "uv" || tolower(base) == "uvx") {
+          past_c = 0
+          skip_arg = 0
+          for (j = 2; j <= ntok; j++) {
+            if (past_c) continue
+            if (skip_arg) { skip_arg = 0; continue }
+            if (tok[j] == "-c") { past_c = 1; continue }
+            if (tok[j] == "-m" && j < ntok && name_hit(tok[j + 1], pat)) { hit = 1; break }
+            if (tok[j] == "--with" || tok[j] == "--with-editable" || tok[j] == "--python" || tok[j] == "-p" || tok[j] == "--from") {
+              skip_arg = 1
+              continue
+            }
+            if (tok[j] ~ /^-/) continue
+            if (is_python(base_of(tok[j]))) continue
+            if (name_hit(base_of(tok[j]), pat)) { hit = 1; break }
+          }
+        }
       }
       if (hit && !(pid in seen)) {
         seen[pid] = 1
@@ -432,6 +489,30 @@ emit_darwin() {
   fi
 }
 
+# Opt-in Darwin telemetry. Separate keys, never a sum, and not the watchdog integer.
+# A missing process leaves rss_bytes empty and process_status=missing, and still
+# exits 0 so a Metal sample is not dropped. Metal in-use is empty unless status
+# is ok (Alloc is a different counter and is not substituted). Swap is empty
+# when vm.swapusage could not be read.
+emit_telemetry() {
+  rss_out=
+  status=missing
+  if [ "$rss_matches" -gt 0 ]; then
+    rss_out=$process_rss_bytes
+    status=ok
+  fi
+  metal_out=
+  if [ "$metal_status" = "ok" ]; then
+    metal_out=$metal_in_use_bytes
+  fi
+  echo "mem.sh: telemetry lists rss_bytes, metal_in_use_bytes, and swap_used_bytes separately; it does not add them" >&2
+  printf '%s\n' \
+    "rss_bytes=${rss_out}" \
+    "metal_in_use_bytes=${metal_out}" \
+    "swap_used_bytes=${swap_used_bytes:-}" \
+    "process_status=${status}"
+}
+
 darwin_main() {
   metal_status=failed
   metal_in_use_bytes=
@@ -480,6 +561,13 @@ darwin_main() {
       fail_probe "$miss_msg"
     fi
     echo "mem.sh: warning: $miss_msg" >&2
+  fi
+
+  # telemetry does not fail closed on a miss or a missing Metal counter.
+  # auto/unified/metal keep the integer stdout contract below.
+  if [ "$mode" = "telemetry" ]; then
+    emit_telemetry
+    exit 0
   fi
 
   use_metal=0
@@ -744,7 +832,7 @@ else
 fi
 
 case "$mode" in
-  auto|unified|metal) ;;
+  auto|unified|metal|telemetry) ;;
   *)
     echo "mem.sh: unknown mode '$mode'" >&2
     exit 2
@@ -752,6 +840,11 @@ case "$mode" in
 esac
 
 os=$(uname -s 2>/dev/null || echo unknown)
+if [ "$mode" = "telemetry" ] && [ "$os" != "Darwin" ]; then
+  echo "mem.sh: telemetry is Darwin Metal in-use and vm.swapusage; fields are empty on this OS" >&2
+  printf '%s\n' "rss_bytes=" "metal_in_use_bytes=" "swap_used_bytes=" "process_status=missing"
+  exit 0
+fi
 if [ "$os" = "Darwin" ]; then
   darwin_main
 else

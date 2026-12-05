@@ -19,6 +19,23 @@ sizes; the multiplier is the only loop correction. It scales dense and
 routed-expert bytes on decode, and both the linear active-parameter term and
 the attention term on prefill. It does not scale the LM head, draft weights,
 KV (unless kv_per_visit is true), or recurrent state (set state_visit_multiplier).
+hc_count is a gated-residual stream count. It is not layer_visit_multiplier.
+A missing multiplier stays 1 even when hc_count is set.
+
+kv_cap_tokens, when set, caps the context used for the core KV term and replaces
+the dense prefill attention span L/2 with min(L/2, cap). indexer_budget is that
+same cap when kv_cap_tokens is omitted. Both set to different integers is an
+error, so a checkpoint budget cannot silently leave the 256K step on dense KV.
+The indexer fields (indexer_compress_ratio, indexer_kv_heads, indexer_head_dim,
+indexer_n_heads) are optional and must be set together. They add a compressed
+KV term and an indexer prefill term. indexer_layers, when set, is the layer
+count for both; otherwise both use attn_layers. Omitting the four fields leaves
+the dense formulas unchanged. Reported sizes are decimal GB (bytes / 1e9), the
+same unit as bandwidth_gbs.
+
+ple_gb and ngram_table_gb are printed and excluded from dense_gb and experts_gb.
+count_ple_bytes or include_ple_in_dense set to true is an error: the n-gram
+table is a row gather, not a full weight read.
 
 routing "independent" (the default) unions top-k draws across every verify and
 draft row. routing "shared" uses top_k / n_experts no matter the row count, for
@@ -56,6 +73,13 @@ _SIZE_FIELDS = (
 )
 _REQUIRED_SIZES = ("dense_gb", "lm_head_gb")
 _ATTN_FIELDS = ("attn_layers", "attn_heads", "head_dim", "extra_flops_per_token")
+_INDEXER_FIELDS = (
+    "indexer_compress_ratio",
+    "indexer_kv_heads",
+    "indexer_head_dim",
+    "indexer_n_heads",
+)
+_PLE_FIELDS = ("ple_gb", "ngram_table_gb")
 
 
 def _require_positive(name, value):
@@ -97,7 +121,10 @@ def _multiplier(m, name):
 
 
 def layer_visit_multiplier(m):
-    """How many times a looped model re-reads checkpoint dense and expert bytes."""
+    """How many times a looped model re-reads checkpoint dense and expert bytes.
+
+    hc_count is not this number. A missing key stays 1.0.
+    """
     return _multiplier(m, "layer_visit_multiplier")
 
 
@@ -134,6 +161,99 @@ def _entry_drafts_accept(entry):
 
 def _prefill_enabled(m):
     return "active_params_b" in m and m["active_params_b"] is not None
+
+
+def _check_ple(m):
+    """The n-gram table is not a dense or expert read. Recording it does not add it."""
+    for name in ("count_ple_bytes", "include_ple_in_dense"):
+        if name not in m:
+            continue
+        if m[name] is True:
+            raise ValueError(
+                "the PLE n-gram table is a row gather; do not add it to dense_gb or experts_gb")
+        if m[name] is not False:
+            raise ValueError("%s must be a boolean, got %r" % (name, m[name]))
+    for name in _PLE_FIELDS:
+        if name not in m:
+            continue
+        value = m[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError("%s must be a non-negative finite number, got %r" % (name, value))
+
+
+def _check_hc(m):
+    """hc_count is gated-residual streams. It does not set layer_visit_multiplier."""
+    if "hc_count" not in m:
+        return
+    if m["hc_count"] is None:
+        raise ValueError("hc_count must be an integer >= 1, got None")
+    _require_integral("hc_count", m["hc_count"], 1)
+
+
+def _indexer(m):
+    """Four indexer fields together, or none. Returns (ratio, kv_heads, head_dim, n_heads)."""
+    present = [name for name in _INDEXER_FIELDS if name in m and m[name] is not None]
+    for name in _INDEXER_FIELDS:
+        if name in m and m[name] is None:
+            raise ValueError("%s must be set together with the other indexer fields, got None" % (name,))
+    if not present:
+        return None
+    if len(present) != len(_INDEXER_FIELDS):
+        raise ValueError(
+            "indexer_compress_ratio, indexer_kv_heads, indexer_head_dim, and "
+            "indexer_n_heads must be set together")
+    ratio = _require_integral("indexer_compress_ratio", m["indexer_compress_ratio"], 1)
+    kv_heads = _require_positive("indexer_kv_heads", m["indexer_kv_heads"])
+    head_dim = _require_positive("indexer_head_dim", m["indexer_head_dim"])
+    n_heads = _require_positive("indexer_n_heads", m["indexer_n_heads"])
+    return ratio, kv_heads, head_dim, n_heads
+
+
+def _resolved_kv_cap(m):
+    """Core KV cap. indexer_budget is the alias when kv_cap_tokens is omitted."""
+    has_cap = "kv_cap_tokens" in m and m["kv_cap_tokens"] is not None
+    has_budget = "indexer_budget" in m and m["indexer_budget"] is not None
+    cap = _require_integral("kv_cap_tokens", m["kv_cap_tokens"], 1) if has_cap else None
+    budget = _require_integral("indexer_budget", m["indexer_budget"], 1) if has_budget else None
+    if cap is not None and budget is not None and cap != budget:
+        raise ValueError(
+            "kv_cap_tokens (%s) and indexer_budget (%s) disagree; set one or make them equal"
+            % (cap, budget))
+    if cap is not None:
+        return cap
+    return budget
+
+
+def _indexer_layer_count(m):
+    """Indexer layer count. Falls back to attn_layers when indexer_layers is omitted."""
+    if "indexer_layers" in m and m["indexer_layers"] is not None:
+        return m["indexer_layers"]
+    return m.get("attn_layers", 0) or 0
+
+
+def _kv_context(m, ctx):
+    """Core KV context. A cap shrinks a long prompt and does not raise a short one."""
+    cap = _resolved_kv_cap(m)
+    if cap is None:
+        return ctx
+    if ctx < cap:
+        return ctx
+    return cap
+
+
+def _indexer_kv_gb(m, ctx, kv_reads, visits):
+    """Compressed indexer cache. Zero when the indexer fields are omitted."""
+    spec = _indexer(m)
+    if spec is None:
+        return 0.0
+    ratio, kv_heads, head_dim, _n_heads = spec
+    layers = _indexer_layer_count(m)
+    elem = m["indexer_elem_bytes"] if "indexer_elem_bytes" in m and m["indexer_elem_bytes"] is not None else 2
+    bytes_per_token = layers * kv_heads * head_dim * elem / float(ratio)
+    gb = bytes_per_token * ctx * kv_reads / 1e9
+    if m.get("kv_per_visit"):
+        gb *= visits
+    return gb
 
 
 def validate(m):
@@ -177,6 +297,14 @@ def validate(m):
             _require_integral("context", ctx, 0)
     layer_visit_multiplier(m)
     state_visit_multiplier(m)
+    _check_ple(m)
+    _check_hc(m)
+    _resolved_kv_cap(m)
+    _indexer(m)
+    if "indexer_layers" in m and m["indexer_layers"] is not None:
+        _require_integral("indexer_layers", m["indexer_layers"], 0)
+    if "indexer_elem_bytes" in m and m["indexer_elem_bytes"] is not None:
+        _require_positive("indexer_elem_bytes", m["indexer_elem_bytes"])
     for name in ("kv_per_verify_row", "kv_per_visit", "recurrent_once_per_step"):
         if name in m and not isinstance(m[name], bool):
             raise ValueError("%s must be a boolean, got %r" % (name, m[name]))
@@ -230,9 +358,11 @@ def step_bytes_gb(m, drafts, ctx=0, n=1):
     rows = (drafts + 1) * n
     verify = visits * (m["dense_gb"] + m.get("experts_gb", 0) * expert_union(m, rows)) + m["lm_head_gb"]
     kv_reads = drafts + 1 if m.get("kv_per_verify_row") else 1
-    kv_gb = m.get("kv_bytes_per_token", 0) * ctx * kv_reads / 1e9
+    kv_ctx = _kv_context(m, ctx)
+    kv_gb = m.get("kv_bytes_per_token", 0) * kv_ctx * kv_reads / 1e9
     if m.get("kv_per_visit"):
         kv_gb *= visits
+    kv_gb += _indexer_kv_gb(m, ctx, kv_reads, visits)
     state_tokens = 1 if m.get("recurrent_once_per_step") else (drafts + 1)
     state_gb = 2 * m.get("recurrent_state_gb", 0) * state_tokens * state_visit_multiplier(m)
     verify += n * (kv_gb + state_gb)
@@ -263,9 +393,20 @@ def prefill_ceiling(m, L):
     """Practical prefill tok/s. Checkpoint FLOPs are multiplied by layer_visit_multiplier."""
     visits = layer_visit_multiplier(m)
     linear = 2 * m["active_params_b"] * 1e9 * visits
-    attn = 4 * m.get("attn_layers", 0) * m.get("attn_heads", 0) * m.get("head_dim", 0) * (L / 2) * visits
+    cap = _resolved_kv_cap(m)
+    if cap is not None:
+        span = min(L / 2.0, float(cap))
+    else:
+        span = L / 2.0
+    attn = 4 * m.get("attn_layers", 0) * m.get("attn_heads", 0) * m.get("head_dim", 0) * span * visits
+    indexer = _indexer(m)
+    indexer_flops = 0
+    if indexer is not None:
+        ratio, _kv_heads, head_dim, n_heads = indexer
+        compressed = (L / float(ratio)) / 2.0
+        indexer_flops = 4 * _indexer_layer_count(m) * n_heads * head_dim * compressed * visits
     extra = m.get("extra_flops_per_token", 0) or 0
-    denom = linear + attn + extra
+    denom = linear + attn + indexer_flops + extra
     if not math.isfinite(denom) or denom <= 0:
         raise ValueError("prefill FLOPs must be positive, got %r" % (denom,))
     rate = m["mfu"] * m["peak_tflops"] * 1e12 / denom
@@ -300,6 +441,24 @@ def _write_report(m, out):
     visits = layer_visit_multiplier(m)
     if visits != 1.0:
         print(f"layer visit multiplier {visits:g} (checkpoint dense_gb, experts_gb, and prefill FLOPs)", file=out)
+    if "hc_count" in m and m["hc_count"] is not None:
+        hc = _require_integral("hc_count", m["hc_count"], 1)
+        if "layer_visit_multiplier" not in m:
+            print(
+                "hc_count %d is gated residual streams, not layer visits; layer_visit_multiplier stays 1" % hc,
+                file=out)
+        elif visits == float(hc) and hc != 1:
+            print(
+                "warning: layer_visit_multiplier equals hc_count; hyper-connections are not loop visits",
+                file=out)
+    ple_notes = []
+    for name in _PLE_FIELDS:
+        if name in m and m[name] is not None:
+            ple_notes.append("%s %.2f GB" % (name, m[name]))
+    if ple_notes:
+        print(
+            "PLE n-gram table excluded from dense_gb and experts_gb (%s)" % ", ".join(ple_notes),
+            file=out)
     if m.get("routing") == "shared":
         print("routing shared (expert fraction is top_k/n_experts for every row)", file=out)
     state_visits = state_visit_multiplier(m)
@@ -325,6 +484,17 @@ def _write_report(m, out):
             print(f"  {L // 1024:>4}K {_format_rate(prefill_ceiling(m, L), 8)}", file=out)
     if m.get("kv_bytes_per_token"):
         print("\nKV: {:.2f} GB per 256K-token stream".format(m["kv_bytes_per_token"] * 262144 / 1e9), file=out)
+        cap = _resolved_kv_cap(m)
+        if cap is not None:
+            capped_gb = m["kv_bytes_per_token"] * cap / 1e9
+            capped_mib = m["kv_bytes_per_token"] * cap / float(2 ** 20)
+            print(
+                "KV cap: %d tokens (%.3f GB, %.1f MiB of the core cache per stream)"
+                % (cap, capped_gb, capped_mib),
+                file=out)
+            if ("kv_cap_tokens" not in m or m["kv_cap_tokens"] is None) and (
+                    "indexer_budget" in m and m["indexer_budget"] is not None):
+                print("KV cap source: indexer_budget", file=out)
 
 
 def render(m):

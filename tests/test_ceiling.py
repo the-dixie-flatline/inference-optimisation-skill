@@ -463,6 +463,132 @@ class DecodeCeilingTest(unittest.TestCase):
         self.assertIn("accept must be between 1 and drafts+1", proc.stderr)
         self.assertEqual(proc.stdout, "")
 
+    def test_kv_cap_and_indexer_are_optional(self):
+        plain = _dense({"kv_bytes_per_token": 1000, "dense_gb": 0})
+        capped = _dense({"kv_bytes_per_token": 1000, "dense_gb": 0, "kv_cap_tokens": 2048})
+        self.assertEqual(ceiling.step_bytes_gb(plain, 0, 100, 1), ceiling.step_bytes_gb(capped, 0, 100, 1))
+        self.assertEqual(ceiling.step_bytes_gb(capped, 0, 100000, 1), ceiling.step_bytes_gb(capped, 0, 2048, 1))
+        self.assertGreater(ceiling.step_bytes_gb(plain, 0, 100000, 1), ceiling.step_bytes_gb(capped, 0, 100000, 1))
+        self.assertEqual(ceiling.decode_ceiling(_dense({"kv_cap_tokens": 2048}), 0, 1, 0, 1), ceiling.decode_ceiling(_dense(), 0, 1, 0, 1))
+
+        attention = {
+            "bandwidth_gbs": 100,
+            "dense_gb": 1,
+            "lm_head_gb": 0,
+            "peak_tflops": 1,
+            "mfu": 0.5,
+            "active_params_b": 2,
+            "attn_layers": 2,
+            "attn_heads": 2,
+            "head_dim": 2,
+        }
+        wide = dict(attention, attn_layers=10, attn_heads=16, head_dim=256)
+        dense_rate = ceiling.prefill_ceiling(wide, 262144)
+        sparse = dict(wide, kv_cap_tokens=2048, indexer_compress_ratio=4,
+                      indexer_kv_heads=1, indexer_head_dim=128, indexer_n_heads=4)
+        self.assertGreater(ceiling.prefill_ceiling(sparse, 262144), dense_rate)
+        self.assertEqual(ceiling.prefill_ceiling(attention, 4096), ceiling.prefill_ceiling(dict(attention), 4096))
+        short = dict(attention, kv_cap_tokens=2048)
+        self.assertEqual(ceiling.prefill_ceiling(attention, 100), ceiling.prefill_ceiling(short, 100))
+
+        indexed = dict(attention, kv_bytes_per_token=0, indexer_compress_ratio=4,
+                       indexer_kv_heads=1, indexer_head_dim=128, indexer_n_heads=4)
+        self.assertGreater(ceiling.step_bytes_gb(indexed, 0, 4096, 1), ceiling.step_bytes_gb(attention, 0, 4096, 1))
+        with self.assertRaisesRegex(ValueError, "must be set together"):
+            ceiling.validate(dict(attention, indexer_compress_ratio=4))
+        with self.assertRaisesRegex(ValueError, "kv_cap_tokens must be an integer >= 1"):
+            ceiling.validate(dict(attention, kv_cap_tokens=0))
+
+    def test_ple_table_and_hc_count_do_not_change_the_visit_or_the_bytes(self):
+        plain = _dense()
+        marked = _dense({"ple_gb": 40, "ngram_table_gb": 12.8, "hc_count": 4})
+        self.assertEqual(ceiling.layer_visit_multiplier(marked), 1.0)
+        self.assertEqual(ceiling.step_bytes_gb(plain, 0, 0, 1), ceiling.step_bytes_gb(marked, 0, 0, 1))
+        self.assertEqual(ceiling.decode_ceiling(plain, 0, 1, 0, 1), ceiling.decode_ceiling(marked, 0, 1, 0, 1))
+        text = ceiling.render(marked)
+        self.assertIn("PLE n-gram table excluded from dense_gb and experts_gb", text)
+        self.assertIn("layer_visit_multiplier stays 1", text)
+        self.assertNotIn("layer visit multiplier 4", text)
+        with self.assertRaisesRegex(ValueError, "do not add it to dense_gb or experts_gb"):
+            ceiling.validate(_dense({"count_ple_bytes": True, "ple_gb": 40}))
+        warned = _dense({"hc_count": 4, "layer_visit_multiplier": 4})
+        self.assertEqual(ceiling.layer_visit_multiplier(warned), 4.0)
+        self.assertIn("hyper-connections are not loop visits", ceiling.render(warned))
+        with self.assertRaisesRegex(ValueError, "hc_count must be an integer >= 1"):
+            ceiling.validate(_dense({"hc_count": None}))
+
+    def test_qwen4_example_keeps_dense_backward_compatibility(self):
+        path = os.path.join(os.path.dirname(EXAMPLE), "ceiling-qwen4-35b-a3b.json")
+        with open(path, encoding="utf-8") as handle:
+            model = json.load(handle)
+        ceiling.validate(model)
+        self.assertEqual(ceiling.layer_visit_multiplier(model), 1.0)
+        without = dict(model)
+        without.pop("ple_gb", None)
+        without.pop("ngram_table_gb", None)
+        without.pop("hc_count", None)
+        self.assertEqual(
+            ceiling.step_bytes_gb(model, 0, 4096, 1),
+            ceiling.step_bytes_gb(without, 0, 4096, 1))
+        core = dict(model)
+        for key in list(core):
+            if key.startswith("indexer_"):
+                core.pop(key)
+        self.assertAlmostEqual(
+            ceiling.step_bytes_gb(core, 0, 262144, 1),
+            ceiling.step_bytes_gb(core, 0, core["kv_cap_tokens"], 1))
+        self.assertGreater(
+            ceiling.step_bytes_gb(model, 0, 262144, 1),
+            ceiling.step_bytes_gb(model, 0, model["kv_cap_tokens"], 1))
+        uncapped = dict(core)
+        uncapped.pop("kv_cap_tokens")
+        self.assertGreater(
+            ceiling.step_bytes_gb(uncapped, 0, 262144, 1),
+            ceiling.step_bytes_gb(core, 0, 262144, 1))
+        text = ceiling.render(model)
+        self.assertIn("KV: ", text)
+        self.assertIn("KV cap: 2048 tokens", text)
+        self.assertIn("excluded from dense_gb and experts_gb", text)
+        self.assertIn("layer_visit_multiplier stays 1", text)
+        self.assertAlmostEqual(model["lm_head_gb"], 0.381)
+
+    def test_indexer_budget_aliases_kv_cap_and_layers_change_prefill(self):
+        base = _dense({
+            "kv_bytes_per_token": 20480,
+            "attn_layers": 10,
+            "attn_heads": 16,
+            "head_dim": 256,
+            "active_params_b": 3,
+            "mfu": 0.5,
+            "peak_tflops": 20,
+            "indexer_compress_ratio": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_n_heads": 4,
+        })
+        capped = dict(base, kv_cap_tokens=2048)
+        alias = dict(base, indexer_budget=2048)
+        self.assertEqual(ceiling._kv_context(capped, 262144), 2048)
+        self.assertEqual(ceiling._kv_context(alias, 262144), 2048)
+        self.assertAlmostEqual(
+            ceiling.step_bytes_gb(capped, 0, 262144, 1),
+            ceiling.step_bytes_gb(alias, 0, 262144, 1))
+        self.assertGreater(
+            ceiling.step_bytes_gb(base, 0, 262144, 1),
+            ceiling.step_bytes_gb(alias, 0, 262144, 1))
+        ceiling.validate(dict(capped, indexer_budget=2048))
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            ceiling.validate(dict(capped, indexer_budget=4096))
+        wide = dict(capped, indexer_layers=10)
+        narrow = dict(capped, indexer_layers=1)
+        self.assertGreater(
+            ceiling.prefill_ceiling(narrow, 262144),
+            ceiling.prefill_ceiling(wide, 262144))
+        text = ceiling.render(alias)
+        self.assertIn("KV cap: 2048 tokens", text)
+        self.assertIn("KV cap source: indexer_budget", text)
+        self.assertNotIn("KV cap source: indexer_budget", ceiling.render(capped))
+
 
 if __name__ == "__main__":
     unittest.main()
