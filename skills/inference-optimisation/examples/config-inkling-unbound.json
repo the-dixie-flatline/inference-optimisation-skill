@@ -1,0 +1,22 @@
+{
+  "name": "inkling-2-mini-unbound",
+  "base_url": "http://127.0.0.1:8090",
+  "model": "inkling-2-mini-unbound",
+  "concurrency": 1,
+  "prefill_lengths": [4096],
+  "temperature": 0.6,
+  "top_p": 1.0,
+  "presence_penalty": 0,
+  "repetition_penalty": 1.0,
+  "reasoning_effort": 0.9,
+  "mtp_enabled": true,
+  "fail_on_cached_prefill": true,
+  "api_key_env": "OMLX_API_KEY",
+  "require_ac": true,
+  "memory": {
+    "cap_gib": 90,
+    "probe": ["bash", "skills/inference-optimisation/scripts/mem.sh", "omlx-server", "auto"],
+    "interval_s": 3,
+    "telemetry": true
+  }
+}
